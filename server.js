@@ -1,0 +1,2899 @@
+'use strict';
+/*
+ * نظام حجز الدور — Queue / Ticket System
+ * Default: Node.js built-in modules only (SQLite), zero dependencies.
+ * If DATABASE_URL is set, PostgreSQL is used instead via the `pg` package
+ * (needed on hosts with an ephemeral filesystem, e.g. Render free tier).
+ * Run:  node server.js        (PORT env optional, default 3000)
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+const TZ = process.env.APP_TIMEZONE || 'Africa/Cairo';
+const DATA_DIR = path.join(__dirname, 'data');
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const USE_PG = !!DATABASE_URL;
+
+// ---------- session secret (env, else file in data/, else ephemeral) ----------
+let SECRET = process.env.SESSION_SECRET;
+if (!SECRET) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const secretPath = path.join(DATA_DIR, 'secret.txt');
+    if (fs.existsSync(secretPath)) {
+      SECRET = fs.readFileSync(secretPath, 'utf8').trim();
+    } else {
+      SECRET = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(secretPath, SECRET, { mode: 0o600 });
+    }
+    if (USE_PG) {
+      console.warn('WARNING: SESSION_SECRET is not set; on hosts with an ephemeral ' +
+        'filesystem, logins will reset whenever the service restarts.');
+    }
+  } catch (e) {
+    SECRET = crypto.randomBytes(32).toString('hex');
+    console.warn('WARNING: SESSION_SECRET not set and data/ is not writable; ' +
+      'sessions will reset on restart.');
+  }
+}
+
+// ---------- database adapter ----------
+// One SQL dialect is written in the app (SQLite-flavoured, `?` placeholders).
+// The adapter translates it for PostgreSQL when DATABASE_URL is set.
+let sqliteDb = null;
+let pgPool = null;
+
+function pgSslConfig(url) {
+  if (/sslmode=disable/i.test(url)) return false;
+  let host = '';
+  try { host = new URL(url).hostname; } catch (e) { /* keep empty */ }
+  // Render external URLs (*.render.com) require SSL; the internal
+  // connection string from a blueprint does not support it.
+  if (/sslmode=(require|verify-ca|verify-full|prefer)/i.test(url) ||
+      host.endsWith('.render.com')) {
+    return { rejectUnauthorized: false };
+  }
+  return undefined;
+}
+
+if (USE_PG) {
+  let pg;
+  try {
+    pg = require('pg');
+  } catch (e) {
+    console.error('DATABASE_URL is set but the "pg" package is not installed. Run: npm install');
+    process.exit(1);
+  }
+  // COUNT(*) and BIGINT arrive as strings by default; make them numbers.
+  pg.types.setTypeParser(20, (v) => parseInt(v, 10));
+  pgPool = new pg.Pool({
+    connectionString: DATABASE_URL,
+    ssl: pgSslConfig(DATABASE_URL),
+    max: 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+  });
+  // Idle clients can be dropped by the host; never crash because of it.
+  pgPool.on('error', (err) => console.error('PostgreSQL pool error:', err.message));
+} else {
+  const { DatabaseSync } = require('node:sqlite');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  sqliteDb = new DatabaseSync(path.join(DATA_DIR, 'queue.db'));
+  sqliteDb.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+}
+
+// Translate app SQL to PostgreSQL:
+//   col = ? COLLATE NOCASE   ->   LOWER(col) = LOWER($n)
+//   ? placeholders           ->   $1, $2, ...  (skipping quoted literals)
+function translateSql(sql) {
+  const s = sql.replace(/([A-Za-z_][\w.]*)\s*=\s*\?\s+COLLATE\s+NOCASE/gi,
+    'LOWER($1) = LOWER(?)');
+  let out = '';
+  let n = 0;
+  let inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      out += ch;
+      if (ch === "'") {
+        if (s[i + 1] === "'") { out += s[i + 1]; i++; } else { inStr = false; }
+      }
+    } else if (ch === "'") {
+      inStr = true;
+      out += ch;
+    } else if (ch === '?') {
+      n++;
+      out += '$' + n;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function cleanParams(params) {
+  return params.map((v) =>
+    (v === undefined || (typeof v === 'number' && Number.isNaN(v))) ? null : v);
+}
+
+async function dbAll(sql, ...params) {
+  params = cleanParams(params);
+  if (USE_PG) return (await pgPool.query(translateSql(sql), params)).rows;
+  return sqliteDb.prepare(sql).all(...params);
+}
+async function dbGet(sql, ...params) {
+  const rows = await dbAll(sql, ...params);
+  return rows[0];
+}
+async function dbRun(sql, ...params) {
+  params = cleanParams(params);
+  if (USE_PG) {
+    const res = await pgPool.query(translateSql(sql), params);
+    return { changes: res.rowCount };
+  }
+  const info = sqliteDb.prepare(sql).run(...params);
+  return { changes: Number(info.changes) };
+}
+// INSERT into a table with an `id` column; returns the new id.
+async function dbInsert(sql, ...params) {
+  params = cleanParams(params);
+  if (USE_PG) {
+    const res = await pgPool.query(translateSql(sql + ' RETURNING id'), params);
+    return res.rows[0].id;
+  }
+  const info = sqliteDb.prepare(sql).run(...params);
+  return Number(info.lastInsertRowid);
+}
+// Multi-statement SQL without parameters (DDL, bulk deletes).
+async function dbExec(sql) {
+  if (USE_PG) { await pgPool.query(sql); return; }
+  sqliteDb.exec(sql);
+}
+function txApi(client) {
+  return {
+    get: async (sql, ...p) => USE_PG
+      ? (await client.query(translateSql(sql), cleanParams(p))).rows[0]
+      : sqliteDb.prepare(sql).get(...cleanParams(p)),
+    all: async (sql, ...p) => USE_PG
+      ? (await client.query(translateSql(sql), cleanParams(p))).rows
+      : sqliteDb.prepare(sql).all(...cleanParams(p)),
+    run: async (sql, ...p) => {
+      if (USE_PG) {
+        const res = await client.query(translateSql(sql), cleanParams(p));
+        return { changes: res.rowCount };
+      }
+      const info = sqliteDb.prepare(sql).run(...cleanParams(p));
+      return { changes: Number(info.changes) };
+    },
+  };
+}
+async function dbTx(fn) {
+  if (!USE_PG) {
+    sqliteDb.exec('BEGIN');
+    try {
+      const r = await fn(txApi(null));
+      sqliteDb.exec('COMMIT');
+      return r;
+    } catch (e) {
+      sqliteDb.exec('ROLLBACK');
+      throw e;
+    }
+  }
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await fn(txApi(client));
+    await client.query('COMMIT');
+    return r;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Serializes critical sections (ticket/appointment number allocation,
+// call-next) within this single process, on both database backends.
+let lockChain = Promise.resolve();
+function withLock(fn) {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.then(() => {}, () => {});
+  return run;
+}
+
+// ---------- schema ----------
+const SQLITE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS employees (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+  all_branches INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  session_version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS branches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name_ar TEXT NOT NULL,
+  name_en TEXT NOT NULL DEFAULT '',
+  is_open INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS branch_hours (
+  branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  weekday INTEGER NOT NULL,
+  open_time TEXT NOT NULL DEFAULT '09:00',
+  close_time TEXT NOT NULL DEFAULT '23:59',
+  is_closed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (branch_id, weekday)
+);
+CREATE TABLE IF NOT EXISTS services (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name_ar TEXT NOT NULL,
+  name_en TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS tickets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  service_id INTEGER REFERENCES services(id) ON DELETE SET NULL,
+  service_name_ar TEXT NOT NULL DEFAULT '',
+  service_name_en TEXT NOT NULL DEFAULT '',
+  mobile TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  day TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  called_at TEXT,
+  finished_at TEXT,
+  served_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_branch_day ON tickets(branch_id, day, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_mobile ON tickets(mobile, branch_id, day, status);
+CREATE TABLE IF NOT EXISTS appointments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  service_id INTEGER REFERENCES services(id) ON DELETE SET NULL,
+  service_name_ar TEXT NOT NULL DEFAULT '',
+  service_name_en TEXT NOT NULL DEFAULT '',
+  mobile TEXT NOT NULL,
+  date TEXT NOT NULL,
+  time TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'booked',
+  ticket_id INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_appt_branch_date ON appointments(branch_id, date, status);
+CREATE INDEX IF NOT EXISTS idx_appt_mobile ON appointments(mobile, status, date);
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip TEXT PRIMARY KEY,
+  fails INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER NOT NULL DEFAULT 0
+);
+`;
+
+// Same schema for PostgreSQL: identity columns, BIGINT for epoch-ms
+// lock timestamps, tables ordered so foreign keys resolve, and
+// case-insensitive username uniqueness via LOWER() indexes.
+const PG_SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS branches (
+  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  name_ar TEXT NOT NULL,
+  name_en TEXT NOT NULL DEFAULT '',
+  is_open INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS branch_hours (
+  branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  weekday INTEGER NOT NULL,
+  open_time TEXT NOT NULL DEFAULT '09:00',
+  close_time TEXT NOT NULL DEFAULT '23:59',
+  is_closed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (branch_id, weekday)
+);
+CREATE TABLE IF NOT EXISTS services (
+  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  name_ar TEXT NOT NULL,
+  name_en TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS admins (
+  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_username_lower ON admins (LOWER(username));
+CREATE TABLE IF NOT EXISTS employees (
+  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  name TEXT NOT NULL,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+  all_branches INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  session_version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_employees_username_lower ON employees (LOWER(username));
+CREATE TABLE IF NOT EXISTS tickets (
+  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  service_id INTEGER REFERENCES services(id) ON DELETE SET NULL,
+  service_name_ar TEXT NOT NULL DEFAULT '',
+  service_name_en TEXT NOT NULL DEFAULT '',
+  mobile TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  day TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  called_at TEXT,
+  finished_at TEXT,
+  served_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_branch_day ON tickets(branch_id, day, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_mobile ON tickets(mobile, branch_id, day, status);
+CREATE TABLE IF NOT EXISTS appointments (
+  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  service_id INTEGER REFERENCES services(id) ON DELETE SET NULL,
+  service_name_ar TEXT NOT NULL DEFAULT '',
+  service_name_en TEXT NOT NULL DEFAULT '',
+  mobile TEXT NOT NULL,
+  date TEXT NOT NULL,
+  time TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'booked',
+  ticket_id INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_appt_branch_date ON appointments(branch_id, date, status);
+CREATE INDEX IF NOT EXISTS idx_appt_mobile ON appointments(mobile, status, date);
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip TEXT PRIMARY KEY,
+  fails INTEGER NOT NULL DEFAULT 0,
+  locked_until BIGINT NOT NULL DEFAULT 0
+);
+`;
+
+// ---------- seed (first run only) ----------
+async function seedIfEmpty() {
+  const branchCount = (await dbGet('SELECT COUNT(*) AS c FROM branches')).c;
+  if (branchCount === 0) {
+    const now = new Date().toISOString();
+    const branchId = await dbInsert(
+      'INSERT INTO branches (name_ar, name_en, is_open, sort_order, created_at) VALUES (?, ?, 1, 1, ?)',
+      'الشروق', 'El Shorouk', now);
+    for (let d = 0; d < 7; d++) {
+      await dbRun(
+        'INSERT INTO branch_hours (branch_id, weekday, open_time, close_time, is_closed) VALUES (?, ?, ?, ?, 0)',
+        branchId, d, '09:00', '23:59');
+    }
+  }
+  const serviceCount = (await dbGet('SELECT COUNT(*) AS c FROM services')).c;
+  if (serviceCount === 0) {
+    const services = [
+      ['تصميم', 'Design'],
+      ['تصوير ورق', 'Paper Photocopying'],
+      ['خدمة عامة', 'General Service'],
+      ['سكان وطباعة خرائط ولوحات', 'Scanning, Map & Board Printing'],
+      ['طباعة ورق A3 وA4 وA5', 'A3 / A4 / A5 Paper Printing'],
+    ];
+    for (let i = 0; i < services.length; i++) {
+      await dbRun('INSERT INTO services (name_ar, name_en, sort_order) VALUES (?, ?, ?)',
+        services[i][0], services[i][1], i + 1);
+    }
+  }
+  const defaults = {
+    brand_ar: 'برناسوس',
+    brand_en: 'Bernasos',
+    tagline_ar: 'انتظار أوضح. خدمة أسهل.',
+    tagline_en: 'Clearer waiting. Easier service.',
+  };
+  for (const [k, v] of Object.entries(defaults)) {
+    await dbRun('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING', k, v);
+  }
+}
+
+// ---------- settings (cached in memory, persisted on change) ----------
+const settingsCache = new Map();
+async function loadSettings() {
+  settingsCache.clear();
+  for (const row of await dbAll('SELECT key, value FROM settings')) {
+    settingsCache.set(row.key, row.value);
+  }
+}
+function getSetting(key, fallback = '') {
+  return settingsCache.has(key) ? settingsCache.get(key) : fallback;
+}
+async function setSetting(key, value) {
+  settingsCache.set(key, value);
+  await dbRun(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    key, value);
+}
+
+// ---------- database init ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function initDb() {
+  if (USE_PG) {
+    // The database may still be provisioning on first deploy; retry briefly.
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 15; attempt++) {
+      try {
+        await pgPool.query('SELECT 1');
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        console.log(`Waiting for PostgreSQL (attempt ${attempt}/15): ${e.message}`);
+        await sleep(2000);
+      }
+    }
+    if (lastErr) throw lastErr;
+    await dbExec(PG_SCHEMA);
+    await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS served_by TEXT');
+  } else {
+    await dbExec(SQLITE_SCHEMA);
+    // migration for databases created before employee accounts existed
+    const cols = (await dbAll('PRAGMA table_info(tickets)')).map((c) => c.name);
+    if (!cols.includes('served_by')) {
+      await dbExec('ALTER TABLE tickets ADD COLUMN served_by TEXT');
+    }
+  }
+  await seedIfEmpty();
+  await loadSettings();
+}
+
+// ---------- generic helpers ----------
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function nowTZ() {
+  return new Date(new Date().toLocaleString('en-US', { timeZone: TZ }));
+}
+function dayStr(d = nowTZ()) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function todayStr() { return dayStr(); }
+function addDays(dateStr, n) {
+  const d = new Date(dateStr + 'T12:00:00');
+  d.setDate(d.getDate() + n);
+  return dayStr(d);
+}
+function weekdayOf(dateStr) {
+  return new Date(dateStr + 'T12:00:00').getDay(); // 0 = Sunday
+}
+function timeToMin(t) {
+  const [h, m] = String(t).split(':').map(Number);
+  return h * 60 + (m || 0);
+}
+function minToTime(min) {
+  return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+}
+function fmtTime12(t, lang) {
+  const [h, m] = String(t).split(':').map(Number);
+  if (lang === 'en') {
+    const suffix = h >= 12 ? 'PM' : 'AM';
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return h12 + ':' + String(m).padStart(2, '0') + ' ' + suffix;
+  }
+  const suffix = h >= 12 ? 'م' : 'ص';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return h12 + ':' + String(m).padStart(2, '0') + ' ' + suffix;
+}
+function fmtDate(dateStr, lang) {
+  const d = new Date(dateStr + 'T12:00:00');
+  const wd = STR[lang].weekdays[d.getDay()];
+  return wd + ' ' + d.getDate() + '/' + (d.getMonth() + 1) + '/' + d.getFullYear();
+}
+function minutesAgo(iso) {
+  const diff = Date.now() - new Date(iso).getTime();
+  return Math.max(0, Math.floor(diff / 60000));
+}
+
+function normalizeMobile(raw) {
+  if (!raw) return null;
+  let m = String(raw).replace(/[\s\-()]/g, '');
+  m = m.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)); // Arabic-Indic digits
+  if (/^01[0125]\d{8}$/.test(m)) return m;                    // Egyptian mobile
+  if (/^0020(1[0125]\d{8})$/.test(m)) return '0' + m.slice(4); // 0020 1xxxxxxxxx
+  if (/^\+20(1[0125]\d{8})$/.test(m)) return '0' + m.slice(3); // +20 1xxxxxxxxx
+  if (/^\+\d{8,15}$/.test(m)) return m;                        // other international
+  return null;
+}
+
+function newToken() {
+  return crypto.randomBytes(18).toString('base64url');
+}
+
+// ---------- i18n ----------
+const STR = {
+  ar: {
+    dir: 'rtl',
+    weekdays: ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'],
+    home_heading: 'اختر فرعك واحجز دورك من موبايلك',
+    choose_branch: 'اختر أقرب فرع ليك',
+    open_now: 'بيستقبل عملاء دلوقتي',
+    closed_now: 'مقفول دلوقتي',
+    waiting_count: 'في الانتظار',
+    now_serving: 'الرقم اللي بيتخدم دلوقتي',
+    footer_note: 'احجز دورك في ثواني',
+    opening_hours: 'مواعيد الشغل',
+    today: 'النهاردة',
+    closed_day: 'إجازة',
+    book_now: 'احجز دورك دلوقتي',
+    service: 'الخدمة',
+    choose_service: 'اختر الخدمة',
+    mobile: 'رقم الموبايل',
+    mobile_hint: 'مثال: 01012345678',
+    privacy_note: 'رقمك بيظهر للموظفين والإدارة بس، ومش بيتنشر.',
+    advance_link: 'أو احجز معاد مسبق',
+    branch_closed_msg: 'الفرع مقفول دلوقتي. جرب فرع تاني أو ارجع في مواعيد الشغل.',
+    back_branches: 'رجوع للفروع',
+    back_branch: 'رجوع لصفحة الفرع',
+    your_number: 'رقمك',
+    branch: 'الفرع',
+    people_ahead: 'قدامك',
+    person: 'شخص',
+    persons: 'أشخاص',
+    nobody_ahead: 'مفيش حد قدامك، دورك اللي جاي',
+    state_waiting: 'استنى دورك، الصفحة دي هتتحدث لوحدها لما يقرب.',
+    state_serving: 'دورك دلوقتي! اتفضل للفرع.',
+    state_done: 'تمت خدمتك. شكراً ليك!',
+    state_noshow: 'تم تخطي رقمك عشان ما حضرتش. احجز دور جديد لو لسه محتاج الخدمة.',
+    state_cancelled: 'تم إلغاء الحجز.',
+    cancel_booking: 'إلغاء الحجز',
+    confirm_cancel: 'متأكد إنك عايز تلغي الحجز؟',
+    duplicate_note: 'عندك حجز دور شغال أصلاً في الفرع ده، وده رقمك:',
+    keep_page: 'خلي الصفحة دي مفتوحة عشان تتابع دورك.',
+    appt_title: 'حجز معاد مسبق',
+    appt_intro: 'اختر اليوم والساعة، هتاخد رقم حجز وتدخل الدور في معادك.',
+    date: 'اليوم',
+    time: 'الساعة',
+    choose_time: 'اختر الساعة',
+    slot_taken: 'محجوز',
+    no_slots: 'مفيش مواعيد متاحة في اليوم ده.',
+    confirm_appt: 'تأكيد الحجز',
+    appt_rules_title: 'قواعد الحجز المسبق',
+    appt_rule1: 'تقدر تحجز لحد أسبوع لقدام.',
+    appt_rule2: 'بحد أقصى 3 حجوزات قادمة لرقم الموبايل الواحد.',
+    appt_rule3: 'تعالى قبل معادك بـ10 دقايق.',
+    appt_number: 'رقم الحجز',
+    appt_confirmed: 'تم تأكيد حجزك',
+    appt_cancelled: 'تم إلغاء الحجز المسبق.',
+    appt_arrived: 'تم تسجيل حضورك ودخلت الدور.',
+    err_invalid_mobile: 'رقم الموبايل مش صحيح. اكتبه بصيغة 01xxxxxxxxx أو برقم دولي يبدأ بـ +.',
+    err_choose_service: 'اختر الخدمة الأول.',
+    err_branch_closed: 'الفرع مقفول دلوقتي ومش بيستقبل حجوزات.',
+    err_slot_taken: 'المعاد ده اتحجز خلاص، اختر معاد تاني.',
+    err_max_appt: 'وصلت للحد الأقصى: 3 حجوزات قادمة لرقم الموبايل ده.',
+    err_date_range: 'تقدر تحجز من النهاردة لحد أسبوع لقدام بس.',
+    err_time_past: 'المعاد ده عدى، اختر معاد تاني.',
+    err_not_found: 'الصفحة مش موجودة.',
+    // admin
+    admin: 'لوحة التحكم',
+    admin_login: 'تسجيل دخول المدير',
+    admin_setup: 'إنشاء حساب المدير',
+    admin_setup_intro: 'دي أول مرة تشغل النظام. اعمل حساب المدير اللي هتتحكم بيه في كل حاجة، واحفظ الباسورد في مكان آمن.',
+    username: 'اسم المستخدم',
+    password: 'كلمة السر',
+    password_confirm: 'تأكيد كلمة السر',
+    login_btn: 'دخول',
+    logout: 'خروج',
+    create_account: 'إنشاء الحساب',
+    err_bad_login: 'اسم المستخدم أو كلمة السر غلط.',
+    err_locked: 'محاولات دخول كتير غلط. استنى شوية وحاول تاني.',
+    err_username_short: 'اسم المستخدم لازم يكون 3 حروف على الأقل.',
+    err_password_short: 'كلمة السر لازم تكون 8 حروف على الأقل.',
+    err_password_mismatch: 'كلمة السر وتأكيدها مش زي بعض.',
+    overview: 'نظرة عامة',
+    branches: 'الفروع',
+    services: 'الخدمات',
+    queue_control: 'إدارة الدور',
+    appointments: 'الحجوزات المسبقة',
+    settings: 'الإعدادات',
+    display_screen: 'شاشة العرض',
+    total_waiting: 'في الانتظار دلوقتي',
+    tickets_today: 'تذاكر النهاردة',
+    appts_today: 'حجوزات النهاردة',
+    open: 'مفتوح',
+    closed: 'مقفول',
+    open_branch: 'افتح الفرع',
+    close_branch: 'اقفل الفرع',
+    add_branch: 'إضافة فرع',
+    edit_branch: 'تعديل فرع',
+    branch_name_ar: 'اسم الفرع (عربي)',
+    branch_name_en: 'اسم الفرع (إنجليزي)',
+    sort_order: 'ترتيب الظهور',
+    save: 'حفظ',
+    add: 'إضافة',
+    edit: 'تعديل',
+    del: 'حذف',
+    confirm_delete_branch: 'متأكد إنك عايز تحذف الفرع ده؟ هيتمسح معاه كل تذاكره وحجوزاته.',
+    confirm_delete_service: 'متأكد إنك عايز تحذف الخدمة دي؟',
+    service_name_ar: 'اسم الخدمة (عربي)',
+    service_name_en: 'اسم الخدمة (إنجليزي)',
+    add_service: 'إضافة خدمة',
+    call_next: 'نادي على اللي بعده',
+    current_serving: 'بيتخدم دلوقتي',
+    nobody_serving: 'مفيش حد بيتخدم دلوقتي',
+    waiting_list: 'قائمة الانتظار',
+    number: 'الرقم',
+    waited: 'استنى',
+    minute: 'دقيقة',
+    done_btn: 'تمت الخدمة',
+    noshow_btn: 'لم يحضر',
+    cancel_btn: 'إلغاء',
+    no_waiting: 'مفيش حد في الانتظار.',
+    today_finished: 'خلصوا النهاردة',
+    status_done: 'تمت',
+    status_noshow: 'لم يحضر',
+    status_cancelled: 'ملغي',
+    status_booked: 'محجوز',
+    status_arrived: 'حضر',
+    pull_to_queue: 'دخّله الدور دلوقتي',
+    no_appointments: 'مفيش حجوزات مسبقة قادمة.',
+    all_branches: 'كل الفروع',
+    brand_name_ar: 'اسم النشاط (عربي)',
+    brand_name_en: 'اسم النشاط (إنجليزي)',
+    tagline_ar: 'الشعار (عربي)',
+    tagline_en: 'الشعار (إنجليزي)',
+    change_password: 'تغيير كلمة السر',
+    current_password: 'كلمة السر الحالية',
+    new_password: 'كلمة السر الجديدة',
+    err_current_password: 'كلمة السر الحالية غلط.',
+    data_tools: 'أدوات البيانات',
+    reset_today: 'تصفير دور النهاردة',
+    reset_today_desc: 'يمسح كل تذاكر النهاردة في كل الفروع.',
+    clear_all: 'مسح كل التذاكر والحجوزات',
+    clear_all_desc: 'يمسح كل التذاكر والحجوزات المسبقة نهائياً. الفروع والخدمات والإعدادات هتفضل زي ما هي.',
+    confirm_reset: 'متأكد؟ هيتمسح دور النهاردة كله.',
+    confirm_clear: 'متأكد؟ هيتمسح كل التذاكر والحجوزات نهائياً ومفيش رجوع.',
+    saved_ok: 'اتحفظ بنجاح.',
+    done_ok: 'تم بنجاح.',
+    next_numbers: 'الأرقام اللي جاية',
+    welcome: 'أهلاً بيك',
+    // employees / staff
+    login_title: 'تسجيل الدخول',
+    staff_panel: 'لوحة الموظفين',
+    employees: 'الموظفين',
+    add_employee: 'إضافة موظف',
+    edit_employee: 'تعديل موظف',
+    employee_name: 'اسم الموظف',
+    assigned_branch: 'الفرع',
+    initial_password: 'كلمة سر مبدئية',
+    active: 'مفعّل',
+    disabled: 'موقوف',
+    enable: 'تفعيل',
+    disable: 'إيقاف',
+    reset_password: 'تعيين كلمة سر جديدة',
+    confirm_delete_employee: 'متأكد إنك عايز تحذف الموظف ده؟ مش هيقدر يدخل النظام تاني.',
+    err_name_required: 'اكتب اسم الموظف.',
+    err_username_taken: 'اسم المستخدم ده مستخدم أصلاً، اختر اسم تاني.',
+    err_employee_not_found: 'الموظف مش موجود.',
+    served_by: 'بيستقبله',
+    served_by_short: 'استقبله',
+    forbidden: 'الصفحة دي مش متاحة لحسابك.',
+    go_staff_panel: 'روح للوحة الموظفين',
+    no_branch_assigned: 'مش متعيّن لك فرع لسه. كلم المدير يعيّن لك فرع عشان تقدر تستقبل العملاء.',
+    my_branch: 'فرعك',
+    change_my_password: 'تغيير كلمة السر بتاعتي',
+    employee_hint: 'الموظف يقدر يستقبل العملاء ويدير الدور في فرعه بس، ومش يقدر يدخل إعدادات النظام.',
+    no_employees: 'مفيش موظفين لسه. ضيف أول موظف من تحت.',
+  },
+  en: {
+    dir: 'ltr',
+    weekdays: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+    home_heading: 'Choose your branch and book your turn from your phone',
+    choose_branch: 'Choose the branch nearest you',
+    open_now: 'Accepting customers now',
+    closed_now: 'Closed now',
+    waiting_count: 'Waiting',
+    now_serving: 'Now serving',
+    footer_note: 'Book your turn in seconds',
+    opening_hours: 'Opening hours',
+    today: 'Today',
+    closed_day: 'Closed',
+    book_now: 'Book my turn now',
+    service: 'Service',
+    choose_service: 'Choose a service',
+    mobile: 'Mobile number',
+    mobile_hint: 'Example: 01012345678',
+    privacy_note: 'Your number is shown only to staff and management.',
+    advance_link: 'Or book an advance appointment',
+    branch_closed_msg: 'This branch is closed now. Try another branch or come back during opening hours.',
+    back_branches: 'Back to branches',
+    back_branch: 'Back to branch page',
+    your_number: 'Your number',
+    branch: 'Branch',
+    people_ahead: 'Ahead of you',
+    person: 'person',
+    persons: 'people',
+    nobody_ahead: 'Nobody ahead of you — you are next',
+    state_waiting: 'Please wait your turn. This page updates automatically as it gets closer.',
+    state_serving: "It's your turn now! Please come to the branch.",
+    state_done: 'You have been served. Thank you!',
+    state_noshow: 'Your number was skipped because you were not there. Book a new turn if you still need the service.',
+    state_cancelled: 'Booking cancelled.',
+    cancel_booking: 'Cancel booking',
+    confirm_cancel: 'Are you sure you want to cancel this booking?',
+    duplicate_note: 'You already have an active ticket at this branch. This is your number:',
+    keep_page: 'Keep this page open to follow your turn.',
+    appt_title: 'Book an advance appointment',
+    appt_intro: 'Choose a day and time, get an appointment number, and join the queue at your time.',
+    date: 'Date',
+    time: 'Time',
+    choose_time: 'Choose a time',
+    slot_taken: 'Booked',
+    no_slots: 'No available times on this day.',
+    confirm_appt: 'Confirm appointment',
+    appt_rules_title: 'Advance booking rules',
+    appt_rule1: 'You can book up to one week ahead.',
+    appt_rule2: 'Maximum 3 upcoming appointments per mobile number.',
+    appt_rule3: 'Please arrive 10 minutes early.',
+    appt_number: 'Appointment number',
+    appt_confirmed: 'Your appointment is confirmed',
+    appt_cancelled: 'Advance appointment cancelled.',
+    appt_arrived: 'You have been checked in and joined the queue.',
+    err_invalid_mobile: 'Invalid mobile number. Use the format 01xxxxxxxxx or an international number starting with +.',
+    err_choose_service: 'Please choose a service first.',
+    err_branch_closed: 'This branch is closed now and is not accepting bookings.',
+    err_slot_taken: 'This time was just booked. Please choose another time.',
+    err_max_appt: 'Limit reached: 3 upcoming appointments for this mobile number.',
+    err_date_range: 'You can book from today up to one week ahead only.',
+    err_time_past: 'This time has passed. Please choose another time.',
+    err_not_found: 'Page not found.',
+    admin: 'Admin Dashboard',
+    admin_login: 'Admin Login',
+    admin_setup: 'Create Admin Account',
+    admin_setup_intro: 'This is the first time the system runs. Create the admin account that controls everything, and keep the password somewhere safe.',
+    username: 'Username',
+    password: 'Password',
+    password_confirm: 'Confirm password',
+    login_btn: 'Log in',
+    logout: 'Log out',
+    create_account: 'Create account',
+    err_bad_login: 'Wrong username or password.',
+    err_locked: 'Too many failed login attempts. Please wait a while and try again.',
+    err_username_short: 'Username must be at least 3 characters.',
+    err_password_short: 'Password must be at least 8 characters.',
+    err_password_mismatch: 'Password and confirmation do not match.',
+    overview: 'Overview',
+    branches: 'Branches',
+    services: 'Services',
+    queue_control: 'Queue Control',
+    appointments: 'Advance Appointments',
+    settings: 'Settings',
+    display_screen: 'Display Screen',
+    total_waiting: 'Waiting now',
+    tickets_today: "Today's tickets",
+    appts_today: "Today's appointments",
+    open: 'Open',
+    closed: 'Closed',
+    open_branch: 'Open branch',
+    close_branch: 'Close branch',
+    add_branch: 'Add branch',
+    edit_branch: 'Edit branch',
+    branch_name_ar: 'Branch name (Arabic)',
+    branch_name_en: 'Branch name (English)',
+    sort_order: 'Display order',
+    save: 'Save',
+    add: 'Add',
+    edit: 'Edit',
+    del: 'Delete',
+    confirm_delete_branch: 'Delete this branch? All its tickets and appointments will be deleted too.',
+    confirm_delete_service: 'Delete this service?',
+    service_name_ar: 'Service name (Arabic)',
+    service_name_en: 'Service name (English)',
+    add_service: 'Add service',
+    call_next: 'Call next',
+    current_serving: 'Now serving',
+    nobody_serving: 'Nobody is being served now',
+    waiting_list: 'Waiting list',
+    number: 'Number',
+    waited: 'Waited',
+    minute: 'min',
+    done_btn: 'Done',
+    noshow_btn: 'No-show',
+    cancel_btn: 'Cancel',
+    no_waiting: 'Nobody is waiting.',
+    today_finished: 'Finished today',
+    status_done: 'Done',
+    status_noshow: 'No-show',
+    status_cancelled: 'Cancelled',
+    status_booked: 'Booked',
+    status_arrived: 'Arrived',
+    pull_to_queue: 'Pull into queue now',
+    no_appointments: 'No upcoming advance appointments.',
+    all_branches: 'All branches',
+    brand_name_ar: 'Business name (Arabic)',
+    brand_name_en: 'Business name (English)',
+    tagline_ar: 'Tagline (Arabic)',
+    tagline_en: 'Tagline (English)',
+    change_password: 'Change password',
+    current_password: 'Current password',
+    new_password: 'New password',
+    err_current_password: 'Current password is wrong.',
+    data_tools: 'Data tools',
+    reset_today: "Reset today's queues",
+    reset_today_desc: "Deletes all of today's tickets in every branch.",
+    clear_all: 'Clear all tickets & appointments',
+    clear_all_desc: 'Permanently deletes all tickets and advance appointments. Branches, services and settings stay as they are.',
+    confirm_reset: "Are you sure? Today's whole queue will be deleted.",
+    confirm_clear: 'Are you sure? All tickets and appointments will be permanently deleted.',
+    saved_ok: 'Saved successfully.',
+    done_ok: 'Done successfully.',
+    next_numbers: 'Next numbers',
+    welcome: 'Welcome',
+    // employees / staff
+    login_title: 'Staff Login',
+    staff_panel: 'Staff Panel',
+    employees: 'Employees',
+    add_employee: 'Add employee',
+    edit_employee: 'Edit employee',
+    employee_name: 'Employee name',
+    assigned_branch: 'Branch',
+    initial_password: 'Initial password',
+    active: 'Active',
+    disabled: 'Disabled',
+    enable: 'Enable',
+    disable: 'Disable',
+    reset_password: 'Set a new password',
+    confirm_delete_employee: 'Delete this employee? They will no longer be able to log in.',
+    err_name_required: 'Please enter the employee name.',
+    err_username_taken: 'This username is already taken. Choose another one.',
+    err_employee_not_found: 'Employee not found.',
+    served_by: 'Served by',
+    served_by_short: 'Served by',
+    forbidden: 'This page is not available for your account.',
+    go_staff_panel: 'Go to the staff panel',
+    no_branch_assigned: 'No branch is assigned to you yet. Ask the admin to assign you a branch so you can receive customers.',
+    my_branch: 'Your branch',
+    change_my_password: 'Change my password',
+    employee_hint: 'An employee can receive customers and manage the queue at his branch only, and cannot access system settings.',
+    no_employees: 'No employees yet. Add the first one below.',
+  },
+};
+function t(lang, key) {
+  return (STR[lang] && STR[lang][key]) || STR.ar[key] || key;
+}
+function brandName(lang) { return getSetting(lang === 'en' ? 'brand_en' : 'brand_ar', 'برناسوس'); }
+function tagline(lang) { return getSetting(lang === 'en' ? 'tagline_en' : 'tagline_ar', ''); }
+function localName(row, lang) {
+  if (lang === 'en') return row.name_en || row.name_ar;
+  return row.name_ar || row.name_en;
+}
+
+// ---------- auth / sessions ----------
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pw, salt, 64).toString('hex');
+  return { salt, hash };
+}
+function verifyPassword(pw, salt, hash) {
+  const h = crypto.scryptSync(pw, salt, 64);
+  const orig = Buffer.from(hash, 'hex');
+  return h.length === orig.length && crypto.timingSafeEqual(h, orig);
+}
+// principal: { role: 'admin'|'employee', id, username, name,
+//              branch_id, all_branches, session_version }
+function signSession(principal) {
+  const payload = Buffer.from(JSON.stringify({
+    r: principal.role,
+    a: principal.id,
+    v: principal.session_version || 1,
+    exp: Date.now() + 7 * 24 * 3600 * 1000,
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+async function verifySession(token) {
+  if (!token || typeof token !== 'string') return null;
+  const [payload, sig] = token.split('.');
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data.a || !data.exp || data.exp < Date.now()) return null;
+    if (data.r === 'employee') {
+      const emp = await dbGet('SELECT * FROM employees WHERE id = ?', data.a);
+      // deleted, disabled, or password reset/changed => session invalid
+      if (!emp || !emp.active || emp.session_version !== (data.v || 1)) return null;
+      return {
+        role: 'employee', id: emp.id, username: emp.username, name: emp.name,
+        branch_id: emp.branch_id, all_branches: !!emp.all_branches,
+        session_version: emp.session_version,
+      };
+    }
+    // admin (also accepts pre-employee tokens that have no role field)
+    const admin = await dbGet('SELECT id, username FROM admins WHERE id = ?', data.a);
+    if (!admin) return null;
+    return {
+      role: 'admin', id: admin.id, username: admin.username, name: admin.username,
+      branch_id: null, all_branches: true, session_version: 1,
+    };
+  } catch {
+    return null;
+  }
+}
+function canAccessBranch(ctx, branchId) {
+  if (!ctx.user) return false;
+  if (ctx.user.role === 'admin' || ctx.user.all_branches) return true;
+  return ctx.user.branch_id != null && Number(ctx.user.branch_id) === Number(branchId);
+}
+async function usernameTaken(username, exceptEmployeeId) {
+  const admin = await dbGet('SELECT id FROM admins WHERE username = ? COLLATE NOCASE', username);
+  if (admin) return true;
+  const emp = await dbGet('SELECT id FROM employees WHERE username = ? COLLATE NOCASE', username);
+  return !!emp && emp.id !== exceptEmployeeId;
+}
+function csrfToken(sessionToken) {
+  return crypto.createHmac('sha256', SECRET).update('csrf:' + sessionToken).digest('base64url');
+}
+function checkCsrf(ctx, body) {
+  if (!ctx.sessionToken || !body || !body._csrf) return false;
+  const expected = csrfToken(ctx.sessionToken);
+  const a = Buffer.from(String(body._csrf));
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function csrfField(ctx) {
+  return `<input type="hidden" name="_csrf" value="${esc(csrfToken(ctx.sessionToken))}">`;
+}
+async function adminExists() {
+  return (await dbGet('SELECT COUNT(*) AS c FROM admins')).c > 0;
+}
+
+// ---------- cookies ----------
+function parseCookies(req) {
+  const out = {};
+  const header = req.headers.cookie || '';
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+function cookieHeader(name, value, opts = {}) {
+  let s = `${name}=${encodeURIComponent(value)}; Path=/; SameSite=Lax`;
+  if (opts.httpOnly !== false) s += '; HttpOnly';
+  if (opts.maxAge) s += `; Max-Age=${opts.maxAge}`;
+  if (opts.secure) s += '; Secure';
+  return s;
+}
+function isHttps(req) {
+  return req.headers['x-forwarded-proto'] === 'https' || (req.socket && req.socket.encrypted);
+}
+
+// ---------- responses ----------
+function sendHtml(res, status, html, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'same-origin',
+    ...extraHeaders,
+  });
+  res.end(html);
+}
+function sendJson(res, status, obj) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(obj));
+}
+function redirect(res, location, cookies) {
+  const headers = { Location: location };
+  if (cookies && cookies.length) headers['Set-Cookie'] = cookies;
+  res.writeHead(302, headers);
+  res.end();
+}
+
+// ---------- design ----------
+const CSS = `
+:root{
+  --bg:#f3f5ec; --card:#ffffff; --green:#14532d; --green2:#166534; --green-soft:#e8f3e4;
+  --lime:#a3e635; --lime-dark:#4d7c0f; --text:#1f2937; --muted:#6b7280; --border:#e3e8da;
+  --red:#dc2626; --red-soft:#fef2f2; --amber:#b45309; --amber-soft:#fffbeb;
+  --shadow:0 2px 14px rgba(20,83,45,.08); --radius:18px;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);
+  font-family:"Segoe UI",Tahoma,"Noto Kufi Arabic","Helvetica Neue",Arial,sans-serif;
+  line-height:1.6}
+a{color:var(--green2);text-decoration:none}
+.wrap{max-width:560px;margin:0 auto;padding:16px 16px 40px}
+.wrap-wide{max-width:980px;margin:0 auto;padding:16px 16px 48px}
+header.top{display:flex;align-items:center;gap:12px;padding:14px 0 6px}
+.logo{width:52px;height:52px;border-radius:14px;background:var(--green);display:flex;align-items:center;justify-content:center;flex:none}
+.logo svg{width:30px;height:30px}
+.brand{font-size:26px;font-weight:800;color:var(--green);line-height:1.2}
+.tagline{color:var(--muted);font-size:14px}
+.lang-switch{margin-inline-start:auto;background:var(--card);border:1px solid var(--border);
+  border-radius:999px;padding:6px 14px;font-weight:700;font-size:14px;box-shadow:var(--shadow)}
+h1{font-size:24px;color:var(--green);margin:18px 0 6px;line-height:1.4}
+h2{font-size:19px;color:var(--green);margin:22px 0 10px}
+h3{font-size:16px;color:var(--green);margin:16px 0 8px}
+.sub{color:var(--muted);margin:0 0 16px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:18px;margin:14px 0}
+.branch-card{display:flex;align-items:center;gap:12px;padding:18px}
+.branch-card .name{font-size:19px;font-weight:800;color:var(--text)}
+.branch-card .meta{color:var(--muted);font-size:13px;margin-top:2px}
+.branch-card .chev{margin-inline-start:auto;color:var(--green2);flex:none}
+[dir="rtl"] .chev svg{transform:scaleX(-1)}
+.badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 12px;
+  font-size:13px;font-weight:700}
+.badge .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+.badge-open{background:#ecfccb;color:var(--lime-dark)}
+.badge-closed{background:#f3f4f6;color:#6b7280}
+label{display:block;font-weight:700;margin:14px 0 6px;color:var(--green)}
+input[type=text],input[type=tel],input[type=password],input[type=date],input[type=time],
+input[type=number],select{width:100%;padding:13px 14px;border:1.5px solid var(--border);
+  border-radius:12px;font-size:16px;font-family:inherit;background:#fff;color:var(--text)}
+input:focus,select:focus{outline:2px solid var(--lime);border-color:var(--green2)}
+.hint{color:var(--muted);font-size:13px;margin-top:4px}
+.btn{display:inline-block;width:100%;text-align:center;background:var(--green);color:#fff;
+  border:none;border-radius:12px;padding:15px 18px;font-size:17px;font-weight:800;
+  font-family:inherit;cursor:pointer;margin-top:18px}
+.btn:hover{background:var(--green2)}
+.btn:disabled{background:#9ca3af;cursor:not-allowed}
+.btn-secondary{background:#fff;color:var(--green);border:1.5px solid var(--green2)}
+.btn-secondary:hover{background:var(--green-soft)}
+.btn-danger{background:var(--red)}
+.btn-danger:hover{background:#b91c1c}
+.btn-small{width:auto;padding:8px 16px;font-size:14px;margin-top:0;border-radius:10px}
+.btn-lime{background:var(--lime);color:var(--green)}
+.btn-lime:hover{background:#bef264}
+.alert{border-radius:12px;padding:13px 16px;margin:14px 0;font-weight:600}
+.alert-error{background:var(--red-soft);color:var(--red);border:1px solid #fecaca}
+.alert-ok{background:#ecfccb;color:var(--lime-dark);border:1px solid #d9f99d}
+.alert-warn{background:var(--amber-soft);color:var(--amber);border:1px solid #fde68a}
+.hours{width:100%;border-collapse:collapse;font-size:15px}
+.hours td{padding:7px 4px;border-bottom:1px solid var(--border)}
+.hours tr:last-child td{border-bottom:none}
+.hours tr.today td{font-weight:800;color:var(--green)}
+.hours .today-tag{background:var(--lime);color:var(--green);border-radius:999px;
+  padding:1px 10px;font-size:12px;font-weight:800;margin-inline-start:8px}
+.stats{display:flex;gap:12px;margin:14px 0}
+.stat{flex:1;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:14px;text-align:center}
+.stat .num{font-size:30px;font-weight:800;color:var(--green);line-height:1.2}
+.stat .lbl{color:var(--muted);font-size:13px}
+.ticket{text-align:center;padding:28px 18px}
+.ticket .lbl{color:var(--muted);font-weight:700}
+.ticket .big{font-size:104px;font-weight:800;color:var(--green);line-height:1.1;
+  font-variant-numeric:tabular-nums}
+.ticket.serving{border:2.5px solid var(--lime);background:#f7fee7}
+.ticket .state{font-size:18px;font-weight:800;margin-top:8px}
+.ticket.serving .state{color:var(--lime-dark)}
+.kv{display:flex;justify-content:space-between;padding:9px 2px;border-bottom:1px solid var(--border)}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--muted)}
+.kv .v{font-weight:800}
+.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:9px;margin-top:8px}
+.slot{position:relative}
+.slot input{position:absolute;opacity:0;inset:0;cursor:pointer}
+.slot span{display:block;text-align:center;padding:11px 4px;border:1.5px solid var(--border);
+  border-radius:12px;background:#fff;font-weight:700;font-size:15px}
+.slot input:checked + span{background:var(--green);color:#fff;border-color:var(--green)}
+.slot input:disabled{cursor:not-allowed}
+.slot input:disabled + span{background:#f3f4f6;color:#9ca3af;text-decoration:line-through}
+.rules{margin:8px 0;padding-inline-start:20px;color:var(--muted)}
+footer.foot{text-align:center;color:var(--muted);font-size:13px;margin-top:28px}
+nav.admin-nav{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+nav.admin-nav a,nav.admin-nav button{background:var(--card);border:1px solid var(--border);
+  border-radius:999px;padding:8px 16px;font-weight:700;font-size:14px;color:var(--green);
+  box-shadow:var(--shadow);font-family:inherit;cursor:pointer}
+nav.admin-nav a.active{background:var(--green);color:#fff}
+table.data{width:100%;border-collapse:collapse;font-size:15px}
+table.data th{text-align:start;color:var(--muted);font-size:13px;padding:8px 6px;border-bottom:2px solid var(--border)}
+table.data td{padding:10px 6px;border-bottom:1px solid var(--border);vertical-align:middle}
+.table-scroll{overflow-x:auto}
+.inline-form{display:inline}
+.row-flex{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.row-flex .grow{flex:1;min-width:160px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.grid2{grid-template-columns:1fr}.ticket .big{font-size:84px}}
+.display-body{background:linear-gradient(160deg,#14532d,#052e16);color:#fff;min-height:100vh;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px}
+.display-branch{font-size:clamp(22px,4vw,40px);font-weight:800;color:#d9f99d}
+.display-lbl{font-size:clamp(16px,2.5vw,26px);color:#bbf7d0;margin-top:18px}
+.display-num{font-size:clamp(140px,34vw,380px);font-weight:800;line-height:1.05;color:#fff;
+  font-variant-numeric:tabular-nums;text-shadow:0 6px 40px rgba(163,230,53,.35)}
+.display-next{font-size:clamp(18px,3vw,30px);color:#ecfccb;margin-top:10px}
+.display-next b{background:rgba(255,255,255,.12);border-radius:12px;padding:2px 16px;margin:0 4px}
+`;
+
+const LOGO_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+<path d="M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a2.5 2.5 0 0 0 0 5v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1a2.5 2.5 0 0 0 0-5V8z" fill="#a3e635"/>
+<path d="M14 6v2m0 3v2m0 3v2" stroke="#14532d" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="0.1 3.4"/>
+</svg>`;
+const CHEV_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+<path d="M9 5l7 7-7 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function layout(lang, title, body, opts = {}) {
+  const other = lang === 'ar' ? 'en' : 'ar';
+  const otherLabel = lang === 'ar' ? 'English' : 'عربي';
+  const wrapClass = opts.wide ? 'wrap-wide' : 'wrap';
+  return `<!DOCTYPE html>
+<html lang="${lang}" dir="${STR[lang].dir}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} | ${esc(brandName(lang))}</title>
+<style>${CSS}</style>
+</head>
+<body>
+<div class="${wrapClass}">
+<header class="top">
+  <a href="/" style="display:flex;align-items:center;gap:12px">
+    <span class="logo">${LOGO_SVG}</span>
+    <span>
+      <span class="brand">${esc(brandName(lang))}</span><br>
+      <span class="tagline">${esc(tagline(lang))}</span>
+    </span>
+  </a>
+  <a class="lang-switch" href="?lang=${other}">${otherLabel}</a>
+</header>
+${body}
+<footer class="foot">${esc(brandName(lang))} — ${esc(t(lang, 'footer_note'))}</footer>
+</div>
+</body>
+</html>`;
+}
+
+function adminLayout(lang, title, active, body, ctx) {
+  const links = [
+    ['/admin', 'overview'],
+    ['/admin/branches', 'branches'],
+    ['/admin/services', 'services'],
+    ['/admin/employees', 'employees'],
+    ['/admin/appointments', 'appointments'],
+    ['/staff', 'staff_panel'],
+    ['/admin/settings', 'settings'],
+  ];
+  const nav = links.map(([href, key]) =>
+    `<a href="${href}" class="${active === key ? 'active' : ''}">${esc(t(lang, key))}</a>`).join('')
+    + `<form class="inline-form" method="post" action="/admin/logout">${csrfField(ctx)}<button type="submit">${esc(t(lang, 'logout'))}</button></form>`;
+  const inner = `<h1>${esc(t(lang, 'admin'))}</h1>
+<p class="sub">${esc(t(lang, 'welcome'))}، ${esc(ctx.admin.username)}</p>
+<nav class="admin-nav">${nav}</nav>
+${body}`;
+  return layout(lang, title, inner, { wide: true });
+}
+
+function staffLayout(lang, title, active, body, ctx) {
+  const links = [
+    ['/staff', 'queue_control'],
+    ['/staff/appointments', 'appointments'],
+    ['/staff/password', 'change_my_password'],
+  ];
+  if (ctx.admin) links.unshift(['/admin', 'admin']);
+  const nav = links.map(([href, key]) =>
+    `<a href="${href}" class="${active === key ? 'active' : ''}">${esc(t(lang, key))}</a>`).join('')
+    + `<form class="inline-form" method="post" action="/admin/logout">${csrfField(ctx)}<button type="submit">${esc(t(lang, 'logout'))}</button></form>`;
+  const inner = `<h1>${esc(t(lang, 'staff_panel'))}</h1>
+<p class="sub">${esc(t(lang, 'welcome'))}، ${esc(ctx.user.name)}</p>
+<nav class="admin-nav">${nav}</nav>
+${body}`;
+  return layout(lang, title, inner, { wide: true });
+}
+
+function forbiddenPage(ctx) {
+  const { lang } = ctx;
+  const body = `<div class="card" style="text-align:center">
+<p style="font-size:18px;font-weight:800">${esc(t(lang, 'forbidden'))}</p>
+<p><a class="btn btn-small" href="/staff">${esc(t(lang, 'go_staff_panel'))}</a></p>
+</div>`;
+  return layout(lang, '403', body);
+}
+
+function alertHtml(kind, msg) {
+  if (!msg) return '';
+  return `<div class="alert alert-${kind}">${esc(msg)}</div>`;
+}
+function flashFromQuery(lang, query) {
+  if (query.ok === 'saved') return alertHtml('ok', t(lang, 'saved_ok'));
+  if (query.ok === 'done') return alertHtml('ok', t(lang, 'done_ok'));
+  return '';
+}
+
+// ---------- domain helpers ----------
+async function getBranches() {
+  return await dbAll('SELECT * FROM branches ORDER BY sort_order, id');
+}
+async function getBranch(id) {
+  return await dbGet('SELECT * FROM branches WHERE id = ?', id);
+}
+async function getServices() {
+  return await dbAll('SELECT * FROM services WHERE active = 1 ORDER BY sort_order, id');
+}
+async function getService(id) {
+  return await dbGet('SELECT * FROM services WHERE id = ? AND active = 1', id);
+}
+async function getHours(branchId) {
+  const rows = await dbAll('SELECT * FROM branch_hours WHERE branch_id = ?', branchId);
+  const byDay = {};
+  for (const r of rows) byDay[r.weekday] = r;
+  return byDay;
+}
+async function waitingCount(branchId, day = todayStr()) {
+  return (await dbGet("SELECT COUNT(*) AS c FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting'", branchId, day)).c;
+}
+async function servingTicket(branchId, day = todayStr()) {
+  return await dbGet("SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'serving' ORDER BY number DESC LIMIT 1", branchId, day);
+}
+async function ticketAhead(ticket) {
+  if (ticket.status !== 'waiting') return 0;
+  return (await dbGet("SELECT COUNT(*) AS c FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' AND number < ?", ticket.branch_id, ticket.day, ticket.number)).c;
+}
+async function createTicket(branch, service, mobile) {
+  // Locked so two simultaneous bookings cannot take the same number.
+  return withLock(async () => {
+    const day = todayStr();
+    const existing = await dbGet(
+      `SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND mobile = ?
+       AND status IN ('waiting','serving') ORDER BY id DESC LIMIT 1`,
+      branch.id, day, mobile);
+    if (existing) return { ticket: existing, duplicate: true };
+    const maxRow = await dbGet(
+      'SELECT COALESCE(MAX(number), 0) AS m FROM tickets WHERE branch_id = ? AND day = ?',
+      branch.id, day);
+    const number = maxRow.m + 1;
+    const token = newToken();
+    const ticketId = await dbInsert(
+      `INSERT INTO tickets (branch_id, service_id, service_name_ar, service_name_en, mobile, number, token, status, day, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)`,
+      branch.id, service.id, service.name_ar, service.name_en, mobile, number, token, day,
+      new Date().toISOString());
+    const ticket = await dbGet('SELECT * FROM tickets WHERE id = ?', ticketId);
+    return { ticket, duplicate: false };
+  });
+}
+async function slotsFor(branchId, dateStr) {
+  const hours = (await getHours(branchId))[weekdayOf(dateStr)];
+  if (!hours || hours.is_closed) return [];
+  const start = timeToMin(hours.open_time);
+  const end = timeToMin(hours.close_time);
+  const taken = new Set(
+    (await dbAll("SELECT time FROM appointments WHERE branch_id = ? AND date = ? AND status = 'booked'", branchId, dateStr)).map((r) => r.time)
+  );
+  const isToday = dateStr === todayStr();
+  const now = nowTZ();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const slots = [];
+  for (let m = start; m < end; m += 30) {
+    const time = minToTime(m);
+    slots.push({
+      time,
+      taken: taken.has(time),
+      past: isToday && m <= nowMin,
+    });
+  }
+  return slots;
+}
+function statusBadge(lang, isOpen) {
+  return isOpen
+    ? `<span class="badge badge-open"><span class="dot"></span>${esc(t(lang, 'open_now'))}</span>`
+    : `<span class="badge badge-closed"><span class="dot"></span>${esc(t(lang, 'closed_now'))}</span>`;
+}
+function serviceOptions(lang, selectedId, services) {
+  return `<option value="">${esc(t(lang, 'choose_service'))}</option>` +
+    services.map((s) =>
+      `<option value="${s.id}"${String(selectedId) === String(s.id) ? ' selected' : ''}>${esc(localName(s, lang))}</option>`
+    ).join('');
+}
+
+// ---------- customer pages ----------
+async function homePage(ctx) {
+  const { lang } = ctx;
+  const branches = await getBranches();
+  const cards = (await Promise.all(branches.map(async (b) => {
+    const waiting = b.is_open ? await waitingCount(b.id) : 0;
+    const serving = b.is_open ? await servingTicket(b.id) : null;
+    const meta = b.is_open
+      ? `${esc(t(lang, 'waiting_count'))}: ${waiting}` +
+        (serving ? ` · ${esc(t(lang, 'now_serving'))}: ${serving.number}` : '')
+      : '';
+    return `<a class="card branch-card" href="/branch/${b.id}">
+      <span>
+        <span class="name">${esc(localName(b, lang))}</span><br>
+        ${statusBadge(lang, b.is_open)}
+        ${meta ? `<div class="meta">${meta}</div>` : ''}
+      </span>
+      <span class="chev">${CHEV_SVG}</span>
+    </a>`;
+  }))).join('');
+  const body = `<h1>${esc(t(lang, 'home_heading'))}</h1>
+<p class="sub">${esc(t(lang, 'choose_branch'))}</p>
+${cards}`;
+  return layout(lang, t(lang, 'home_heading'), body);
+}
+
+async function branchPage(ctx, branch, opts = {}) {
+  const { lang } = ctx;
+  const hours = await getHours(branch.id);
+  const todayWd = nowTZ().getDay();
+  // order hours starting from today
+  const order = [0, 1, 2, 3, 4, 5, 6].map((i) => (todayWd + i) % 7);
+  const hoursRows = order.map((wd) => {
+    const h = hours[wd];
+    const isToday = wd === todayWd;
+    const val = !h || h.is_closed
+      ? esc(t(lang, 'closed_day'))
+      : `${fmtTime12(h.open_time, lang)} – ${fmtTime12(h.close_time, lang)}`;
+    return `<tr class="${isToday ? 'today' : ''}">
+      <td>${esc(STR[lang].weekdays[wd])}${isToday ? `<span class="today-tag">${esc(t(lang, 'today'))}</span>` : ''}</td>
+      <td style="text-align:end">${val}</td></tr>`;
+  }).join('');
+  const serving = await servingTicket(branch.id);
+  const waiting = await waitingCount(branch.id);
+  const form = branch.is_open
+    ? `<form method="post" action="/branch/${branch.id}/book">
+        <label for="service">${esc(t(lang, 'service'))}</label>
+        <select id="service" name="service_id" required>${serviceOptions(lang, opts.serviceId, await getServices())}</select>
+        <label for="mobile">${esc(t(lang, 'mobile'))}</label>
+        <input id="mobile" name="mobile" type="tel" inputmode="tel" autocomplete="tel"
+               placeholder="${esc(t(lang, 'mobile_hint'))}" value="${esc(opts.mobile || '')}" required>
+        <div class="hint">${esc(t(lang, 'privacy_note'))}</div>
+        <button class="btn" type="submit">${esc(t(lang, 'book_now'))}</button>
+      </form>`
+    : `${alertHtml('warn', t(lang, 'branch_closed_msg'))}
+       <button class="btn" disabled>${esc(t(lang, 'book_now'))}</button>`;
+  const body = `<p style="margin:14px 0 0"><a href="/">← ${esc(t(lang, 'back_branches'))}</a></p>
+<h1>${esc(localName(branch, lang))}</h1>
+<p>${statusBadge(lang, branch.is_open)}</p>
+<div class="stats">
+  <div class="stat"><div class="num">${serving ? serving.number : '—'}</div><div class="lbl">${esc(t(lang, 'now_serving'))}</div></div>
+  <div class="stat"><div class="num">${waiting}</div><div class="lbl">${esc(t(lang, 'waiting_count'))}</div></div>
+</div>
+${alertHtml('error', opts.error)}
+<div class="card">${form}</div>
+<a class="btn btn-secondary" href="/branch/${branch.id}/appointments">${esc(t(lang, 'advance_link'))}</a>
+<div class="card">
+  <h3 style="margin-top:0">${esc(t(lang, 'opening_hours'))}</h3>
+  <table class="hours">${hoursRows}</table>
+</div>`;
+  return layout(lang, localName(branch, lang), body);
+}
+
+async function bookTicketHandler(req, res, params, query, body, ctx) {
+  const { lang } = ctx;
+  const branch = await getBranch(Number(params.id));
+  if (!branch) return sendHtml(res, 404, layout(lang, '404', `<div class="card">${esc(t(lang, 'err_not_found'))}</div>`));
+  const service = await getService(Number(body.service_id));
+  const mobile = normalizeMobile(body.mobile);
+  let error = null;
+  if (!branch.is_open) error = t(lang, 'err_branch_closed');
+  else if (!service) error = t(lang, 'err_choose_service');
+  else if (!mobile) error = t(lang, 'err_invalid_mobile');
+  if (error) {
+    return sendHtml(res, 400, await branchPage(ctx, branch, { error, serviceId: body.service_id, mobile: body.mobile }));
+  }
+  const { ticket, duplicate } = await createTicket(branch, service, mobile);
+  return redirect(res, `/ticket/${ticket.token}${duplicate ? '?dup=1' : ''}`);
+}
+
+function ticketStateText(lang, ticket, ahead) {
+  switch (ticket.status) {
+    case 'waiting':
+      return ahead === 0 ? t(lang, 'nobody_ahead') : t(lang, 'state_waiting');
+    case 'serving': return t(lang, 'state_serving');
+    case 'done': return t(lang, 'state_done');
+    case 'noshow': return t(lang, 'state_noshow');
+    case 'cancelled': return t(lang, 'state_cancelled');
+    default: return '';
+  }
+}
+
+async function ticketPage(ctx, ticket, query) {
+  const { lang } = ctx;
+  const branch = await getBranch(ticket.branch_id);
+  const ahead = await ticketAhead(ticket);
+  const serving = await servingTicket(ticket.branch_id, ticket.day);
+  const serviceName = lang === 'en' ? (ticket.service_name_en || ticket.service_name_ar) : ticket.service_name_ar;
+  const active = ticket.status === 'waiting' || ticket.status === 'serving';
+  const body = `<p style="margin:14px 0 0"><a href="/branch/${branch.id}">← ${esc(t(lang, 'back_branch'))}</a></p>
+${query.dup ? alertHtml('warn', t(lang, 'duplicate_note')) : ''}
+<div class="card ticket ${ticket.status === 'serving' ? 'serving' : ''}" id="ticketCard">
+  <div class="lbl">${esc(t(lang, 'your_number'))}</div>
+  <div class="big" id="ticketNumber">${ticket.number}</div>
+  <div class="state" id="ticketState">${esc(ticketStateText(lang, ticket, ahead))}</div>
+</div>
+<div class="stats">
+  <div class="stat"><div class="num" id="aheadNum">${ticket.status === 'waiting' ? ahead : '—'}</div>
+    <div class="lbl">${esc(t(lang, 'people_ahead'))}</div></div>
+  <div class="stat"><div class="num" id="servingNum">${serving ? serving.number : '—'}</div>
+    <div class="lbl">${esc(t(lang, 'now_serving'))}</div></div>
+</div>
+<div class="card">
+  <div class="kv"><span class="k">${esc(t(lang, 'branch'))}</span><span class="v">${esc(localName(branch, lang))}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'service'))}</span><span class="v">${esc(serviceName)}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'mobile'))}</span><span class="v" dir="ltr">${esc(ticket.mobile)}</span></div>
+</div>
+${active ? `<p class="sub" style="text-align:center">${esc(t(lang, 'keep_page'))}</p>` : ''}
+${ticket.status === 'waiting' ? `
+<form method="post" action="/ticket/${esc(ticket.token)}/cancel"
+      onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_cancel'))})">
+  <button class="btn btn-secondary" type="submit">${esc(t(lang, 'cancel_booking'))}</button>
+</form>` : ''}
+<script>
+(function(){
+  var token = ${JSON.stringify(ticket.token)};
+  var lastStatus = ${JSON.stringify(ticket.status)};
+  var strings = ${JSON.stringify({
+    waiting: t(lang, 'state_waiting'), nobody: t(lang, 'nobody_ahead'),
+    serving: t(lang, 'state_serving'), done: t(lang, 'state_done'),
+    noshow: t(lang, 'state_noshow'), cancelled: t(lang, 'state_cancelled'),
+  })};
+  function beep(){
+    try{
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if(!AC) return;
+      var ac = new AC(), o = ac.createOscillator(), g = ac.createGain();
+      o.connect(g); g.connect(ac.destination);
+      o.frequency.value = 880; g.gain.value = 0.15;
+      o.start(); o.stop(ac.currentTime + 0.5);
+    }catch(e){}
+    if(navigator.vibrate) navigator.vibrate([200,100,200]);
+  }
+  function poll(){
+    fetch('/api/ticket/' + token).then(function(r){ return r.json(); }).then(function(d){
+      if(!d || !d.status) return;
+      document.getElementById('aheadNum').textContent = d.status === 'waiting' ? d.ahead : '—';
+      document.getElementById('servingNum').textContent = d.nowServing != null ? d.nowServing : '—';
+      var stateEl = document.getElementById('ticketState');
+      if(d.status === 'waiting') stateEl.textContent = d.ahead === 0 ? strings.nobody : strings.waiting;
+      else stateEl.textContent = strings[d.status] || '';
+      document.getElementById('ticketCard').classList.toggle('serving', d.status === 'serving');
+      if(d.status !== lastStatus){
+        if(d.status === 'serving') beep();
+        lastStatus = d.status;
+        if(d.status === 'done' || d.status === 'noshow' || d.status === 'cancelled'){
+          setTimeout(function(){ location.reload(); }, 800);
+        }
+      }
+    }).catch(function(){});
+  }
+  if(lastStatus === 'waiting' || lastStatus === 'serving') setInterval(poll, 5000);
+})();
+</script>`;
+  return layout(lang, `${t(lang, 'your_number')} ${ticket.number}`, body);
+}
+
+async function appointmentsPage(ctx, branch, opts = {}) {
+  const { lang } = ctx;
+  const today = todayStr();
+  const maxDate = addDays(today, 7);
+  const dateVal = opts.date || addDays(today, 1);
+  const body = `<p style="margin:14px 0 0"><a href="/branch/${branch.id}">← ${esc(t(lang, 'back_branch'))}</a></p>
+<h1>${esc(t(lang, 'appt_title'))}</h1>
+<p class="sub">${esc(localName(branch, lang))} — ${esc(t(lang, 'appt_intro'))}</p>
+${alertHtml('error', opts.error)}
+<div class="card">
+<form method="post" action="/branch/${branch.id}/appointments">
+  <label for="service">${esc(t(lang, 'service'))}</label>
+  <select id="service" name="service_id" required>${serviceOptions(lang, opts.serviceId, await getServices())}</select>
+  <label for="date">${esc(t(lang, 'date'))}</label>
+  <input id="date" name="date" type="date" min="${today}" max="${maxDate}" value="${esc(dateVal)}" required>
+  <label>${esc(t(lang, 'time'))}</label>
+  <div id="slots" class="slots"><span class="hint">…</span></div>
+  <label for="mobile">${esc(t(lang, 'mobile'))}</label>
+  <input id="mobile" name="mobile" type="tel" inputmode="tel" autocomplete="tel"
+         placeholder="${esc(t(lang, 'mobile_hint'))}" value="${esc(opts.mobile || '')}" required>
+  <div class="hint">${esc(t(lang, 'privacy_note'))}</div>
+  <button class="btn" type="submit">${esc(t(lang, 'confirm_appt'))}</button>
+</form>
+</div>
+<div class="card">
+  <h3 style="margin-top:0">${esc(t(lang, 'appt_rules_title'))}</h3>
+  <ul class="rules">
+    <li>${esc(t(lang, 'appt_rule1'))}</li>
+    <li>${esc(t(lang, 'appt_rule2'))}</li>
+    <li>${esc(t(lang, 'appt_rule3'))}</li>
+  </ul>
+</div>
+<script>
+(function(){
+  var branchId = ${branch.id};
+  var lang = ${JSON.stringify(lang)};
+  var noSlots = ${JSON.stringify(t(lang, 'no_slots'))};
+  var dateInput = document.getElementById('date');
+  var slotsEl = document.getElementById('slots');
+  function fmt(time){
+    var p = time.split(':'), h = +p[0], m = p[1];
+    if(lang === 'en'){ var s = h >= 12 ? 'PM' : 'AM'; return (h % 12 || 12) + ':' + m + ' ' + s; }
+    return (h % 12 || 12) + ':' + m + ' ' + (h >= 12 ? 'م' : 'ص');
+  }
+  function load(){
+    var date = dateInput.value;
+    if(!date){ slotsEl.innerHTML = ''; return; }
+    slotsEl.innerHTML = '<span class="hint">…</span>';
+    fetch('/api/branch/' + branchId + '/slots?date=' + encodeURIComponent(date))
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if(!d.slots || !d.slots.length){ slotsEl.innerHTML = '<span class="hint">' + noSlots + '</span>'; return; }
+        slotsEl.innerHTML = d.slots.map(function(s){
+          var dis = (s.taken || s.past) ? ' disabled' : '';
+          return '<label class="slot"><input type="radio" name="time" value="' + s.time + '"' + dis + ' required>' +
+                 '<span>' + fmt(s.time) + '</span></label>';
+        }).join('');
+      })
+      .catch(function(){ slotsEl.innerHTML = '<span class="hint">' + noSlots + '</span>'; });
+  }
+  dateInput.addEventListener('change', load);
+  load();
+})();
+</script>`;
+  return layout(lang, t(lang, 'appt_title'), body);
+}
+
+async function bookAppointmentHandler(req, res, params, query, body, ctx) {
+  const { lang } = ctx;
+  const branch = await getBranch(Number(params.id));
+  if (!branch) return sendHtml(res, 404, layout(lang, '404', `<div class="card">${esc(t(lang, 'err_not_found'))}</div>`));
+  const service = await getService(Number(body.service_id));
+  const mobile = normalizeMobile(body.mobile);
+  const date = String(body.date || '');
+  const time = String(body.time || '');
+  const today = todayStr();
+  const fail = async (error) => sendHtml(res, 400, await appointmentsPage(ctx, branch, {
+    error, serviceId: body.service_id, mobile: body.mobile, date: date || undefined,
+  }));
+
+  if (!service) return fail(t(lang, 'err_choose_service'));
+  if (!mobile) return fail(t(lang, 'err_invalid_mobile'));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > addDays(today, 7)) {
+    return fail(t(lang, 'err_date_range'));
+  }
+  // Locked so two simultaneous bookings cannot take the same slot/number.
+  return withLock(async () => {
+    const slot = (await slotsFor(branch.id, date)).find((s) => s.time === time);
+    if (!slot) return fail(t(lang, 'err_slot_taken'));
+    if (slot.past) return fail(t(lang, 'err_time_past'));
+    if (slot.taken) return fail(t(lang, 'err_slot_taken'));
+    const upcoming = (await dbGet(
+      "SELECT COUNT(*) AS c FROM appointments WHERE mobile = ? AND status = 'booked' AND date >= ?",
+      mobile, today)).c;
+    if (upcoming >= 3) return fail(t(lang, 'err_max_appt'));
+
+    const maxRow = await dbGet(
+      'SELECT COALESCE(MAX(number), 0) AS m FROM appointments WHERE branch_id = ? AND date = ?',
+      branch.id, date);
+    const token = newToken();
+    await dbRun(
+      `INSERT INTO appointments (branch_id, service_id, service_name_ar, service_name_en, mobile, date, time, number, token, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'booked', ?)`,
+      branch.id, service.id, service.name_ar, service.name_en, mobile, date, time,
+      maxRow.m + 1, token, new Date().toISOString());
+    return redirect(res, `/appointment/${token}`);
+  });
+}
+
+async function appointmentPage(ctx, appt) {
+  const { lang } = ctx;
+  const branch = await getBranch(appt.branch_id);
+  const serviceName = lang === 'en' ? (appt.service_name_en || appt.service_name_ar) : appt.service_name_ar;
+  let stateHtml = '';
+  if (appt.status === 'booked') stateHtml = alertHtml('ok', t(lang, 'appt_confirmed') + ' — ' + t(lang, 'appt_rule3'));
+  else if (appt.status === 'cancelled') stateHtml = alertHtml('warn', t(lang, 'appt_cancelled'));
+  else if (appt.status === 'arrived') stateHtml = alertHtml('ok', t(lang, 'appt_arrived'));
+  const body = `<p style="margin:14px 0 0"><a href="/branch/${branch.id}">← ${esc(t(lang, 'back_branch'))}</a></p>
+${stateHtml}
+<div class="card ticket">
+  <div class="lbl">${esc(t(lang, 'appt_number'))}</div>
+  <div class="big">${appt.number}</div>
+</div>
+<div class="card">
+  <div class="kv"><span class="k">${esc(t(lang, 'branch'))}</span><span class="v">${esc(localName(branch, lang))}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'service'))}</span><span class="v">${esc(serviceName)}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'date'))}</span><span class="v">${esc(fmtDate(appt.date, lang))}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'time'))}</span><span class="v">${esc(fmtTime12(appt.time, lang))}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'mobile'))}</span><span class="v" dir="ltr">${esc(appt.mobile)}</span></div>
+</div>
+${appt.status === 'booked' ? `
+<form method="post" action="/appointment/${esc(appt.token)}/cancel"
+      onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_cancel'))})">
+  <button class="btn btn-secondary" type="submit">${esc(t(lang, 'cancel_booking'))}</button>
+</form>` : ''}`;
+  return layout(lang, t(lang, 'appt_title'), body);
+}
+
+function displayPage(ctx, branch) {
+  const { lang } = ctx;
+  return `<!DOCTYPE html>
+<html lang="${lang}" dir="${STR[lang].dir}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(t(lang, 'display_screen'))} | ${esc(localName(branch, lang))}</title>
+<style>${CSS}</style>
+</head>
+<body>
+<div class="display-body">
+  <div class="display-branch">${esc(brandName(lang))} — ${esc(localName(branch, lang))}</div>
+  <div class="display-lbl">${esc(t(lang, 'now_serving'))}</div>
+  <div class="display-num" id="curNum">—</div>
+  <div class="display-next" id="nextNums"></div>
+</div>
+<script>
+(function(){
+  var branchId = ${branch.id};
+  var nextLabel = ${JSON.stringify(t(lang, 'next_numbers'))};
+  function poll(){
+    fetch('/api/display/' + branchId).then(function(r){ return r.json(); }).then(function(d){
+      document.getElementById('curNum').textContent = d.current != null ? d.current : '—';
+      var el = document.getElementById('nextNums');
+      if(d.next && d.next.length){
+        el.innerHTML = nextLabel + ': ' + d.next.map(function(n){ return '<b>' + n + '</b>'; }).join('');
+      } else el.innerHTML = '';
+    }).catch(function(){});
+  }
+  poll();
+  setInterval(poll, 4000);
+})();
+</script>
+</body>
+</html>`;
+}
+
+// ---------- admin pages ----------
+async function requireAdmin(req, res, ctx) {
+  if (ctx.admin) return true;
+  if (ctx.user) { // logged-in employee: hard server-side rejection
+    sendHtml(res, 403, forbiddenPage(ctx));
+    return false;
+  }
+  redirect(res, await adminExists() ? '/admin/login' : '/admin/setup');
+  return false;
+}
+async function requireStaff(req, res, ctx) {
+  if (ctx.user) return true;
+  redirect(res, await adminExists() ? '/admin/login' : '/admin/setup');
+  return false;
+}
+function requireBranchScope(req, res, ctx, branchId) {
+  if (canAccessBranch(ctx, branchId)) return true;
+  sendHtml(res, 403, forbiddenPage(ctx));
+  return false;
+}
+function guardCsrf(req, res, ctx, body) {
+  if (checkCsrf(ctx, body)) return true;
+  sendHtml(res, 403, layout(ctx.lang, '403', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  return false;
+}
+
+function setupPage(ctx, error) {
+  const { lang } = ctx;
+  const body = `<h1>${esc(t(lang, 'admin_setup'))}</h1>
+<p class="sub">${esc(t(lang, 'admin_setup_intro'))}</p>
+${alertHtml('error', error)}
+<div class="card">
+<form method="post" action="/admin/setup">
+  <label for="username">${esc(t(lang, 'username'))}</label>
+  <input id="username" name="username" type="text" autocomplete="username" required>
+  <label for="password">${esc(t(lang, 'password'))}</label>
+  <input id="password" name="password" type="password" autocomplete="new-password" required>
+  <label for="password2">${esc(t(lang, 'password_confirm'))}</label>
+  <input id="password2" name="password2" type="password" autocomplete="new-password" required>
+  <button class="btn" type="submit">${esc(t(lang, 'create_account'))}</button>
+</form>
+</div>`;
+  return layout(lang, t(lang, 'admin_setup'), body);
+}
+
+function loginPage(ctx, error) {
+  const { lang } = ctx;
+  const body = `<h1>${esc(t(lang, 'login_title'))}</h1>
+${alertHtml('error', error)}
+<div class="card">
+<form method="post" action="/admin/login">
+  <label for="username">${esc(t(lang, 'username'))}</label>
+  <input id="username" name="username" type="text" autocomplete="username" required>
+  <label for="password">${esc(t(lang, 'password'))}</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button class="btn" type="submit">${esc(t(lang, 'login_btn'))}</button>
+</form>
+</div>`;
+  return layout(lang, t(lang, 'login_title'), body);
+}
+
+function setSessionCookie(req, principal) {
+  return cookieHeader('session', signSession(principal), {
+    maxAge: 7 * 24 * 3600,
+    secure: isHttps(req),
+  });
+}
+
+async function setupHandler(req, res, params, query, body, ctx) {
+  const { lang } = ctx;
+  if (await adminExists()) return redirect(res, '/admin/login');
+  const username = String(body.username || '').trim();
+  const password = String(body.password || '');
+  const password2 = String(body.password2 || '');
+  if (username.length < 3) return sendHtml(res, 400, setupPage(ctx, t(lang, 'err_username_short')));
+  if (password.length < 8) return sendHtml(res, 400, setupPage(ctx, t(lang, 'err_password_short')));
+  if (password !== password2) return sendHtml(res, 400, setupPage(ctx, t(lang, 'err_password_mismatch')));
+  const { salt, hash } = hashPassword(password);
+  const adminId = await dbInsert(
+    'INSERT INTO admins (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)',
+    username, hash, salt, new Date().toISOString());
+  const principal = { role: 'admin', id: adminId, session_version: 1 };
+  return redirect(res, '/admin', [setSessionCookie(req, principal)]);
+}
+
+async function loginHandler(req, res, params, query, body, ctx) {
+  const { lang } = ctx;
+  if (!await adminExists()) return redirect(res, '/admin/setup');
+  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+    .toString().split(',')[0].trim();
+  const attempt = await dbGet('SELECT * FROM login_attempts WHERE ip = ?', ip);
+  if (attempt && attempt.locked_until > Date.now()) {
+    return sendHtml(res, 429, loginPage(ctx, t(lang, 'err_locked')));
+  }
+  const username = String(body.username || '').trim();
+  const password = String(body.password || '');
+  const admin = await dbGet('SELECT * FROM admins WHERE username = ? COLLATE NOCASE', username);
+  let principal = null;
+  if (admin && verifyPassword(password, admin.salt, admin.password_hash)) {
+    principal = { role: 'admin', id: admin.id, session_version: 1 };
+  } else {
+    const emp = await dbGet('SELECT * FROM employees WHERE username = ? COLLATE NOCASE', username);
+    if (emp && emp.active && verifyPassword(password, emp.salt, emp.password_hash)) {
+      principal = { role: 'employee', id: emp.id, session_version: emp.session_version };
+    }
+  }
+  if (!principal) {
+    const fails = (attempt ? attempt.fails : 0) + 1;
+    const lockedUntil = fails >= 5 ? Date.now() + 15 * 60 * 1000 : 0;
+    await dbRun(`INSERT INTO login_attempts (ip, fails, locked_until) VALUES (?, ?, ?)
+       ON CONFLICT(ip) DO UPDATE SET fails = excluded.fails, locked_until = excluded.locked_until`, ip, fails >= 5 ? 0 : fails, lockedUntil);
+    await new Promise((r) => setTimeout(r, 600));
+    return sendHtml(res, 401, loginPage(ctx, lockedUntil ? t(lang, 'err_locked') : t(lang, 'err_bad_login')));
+  }
+  await dbRun('DELETE FROM login_attempts WHERE ip = ?', ip);
+  const landing = principal.role === 'admin' ? '/admin' : '/staff';
+  return redirect(res, landing, [setSessionCookie(req, principal)]);
+}
+
+async function dashboardPage(ctx, query) {
+  const { lang } = ctx;
+  const today = todayStr();
+  const branches = await getBranches();
+  let totalWaiting = 0, totalTickets = 0, totalAppts = 0;
+  const rows = (await Promise.all(branches.map(async (b) => {
+    const waiting = await waitingCount(b.id, today);
+    const serving = await servingTicket(b.id, today);
+    const tickets = (await dbGet(
+      'SELECT COUNT(*) AS c FROM tickets WHERE branch_id = ? AND day = ?',
+      b.id, today)).c;
+    const appts = (await dbGet(
+      "SELECT COUNT(*) AS c FROM appointments WHERE branch_id = ? AND date = ? AND status = 'booked'",
+      b.id, today)).c;
+    totalWaiting += waiting; totalTickets += tickets; totalAppts += appts;
+    return `<tr>
+      <td><b>${esc(localName(b, lang))}</b><br>${statusBadge(lang, b.is_open)}</td>
+      <td>${waiting}</td>
+      <td>${serving ? serving.number : '—'}</td>
+      <td>${tickets}</td>
+      <td>${appts}</td>
+      <td>
+        <div class="row-flex">
+          <a class="btn btn-small" href="/admin/queue/${b.id}">${esc(t(lang, 'queue_control'))}</a>
+          <form class="inline-form" method="post" action="/admin/branches/${b.id}/toggle">
+            ${csrfField(ctx)}
+            <button class="btn btn-small btn-secondary" type="submit">${esc(b.is_open ? t(lang, 'close_branch') : t(lang, 'open_branch'))}</button>
+          </form>
+          <a class="btn btn-small btn-secondary" href="/display/${b.id}" target="_blank">${esc(t(lang, 'display_screen'))}</a>
+        </div>
+      </td>
+    </tr>`;
+  }))).join('');
+  const body = `${flashFromQuery(lang, query)}
+<div class="stats">
+  <div class="stat"><div class="num">${totalWaiting}</div><div class="lbl">${esc(t(lang, 'total_waiting'))}</div></div>
+  <div class="stat"><div class="num">${totalTickets}</div><div class="lbl">${esc(t(lang, 'tickets_today'))}</div></div>
+  <div class="stat"><div class="num">${totalAppts}</div><div class="lbl">${esc(t(lang, 'appts_today'))}</div></div>
+</div>
+<div class="card table-scroll">
+<table class="data">
+<tr><th>${esc(t(lang, 'branch'))}</th><th>${esc(t(lang, 'waiting_count'))}</th>
+<th>${esc(t(lang, 'now_serving'))}</th><th>${esc(t(lang, 'tickets_today'))}</th>
+<th>${esc(t(lang, 'appts_today'))}</th><th></th></tr>
+${rows}
+</table>
+</div>`;
+  return adminLayout(lang, t(lang, 'overview'), 'overview', body, ctx);
+}
+
+async function branchesAdminPage(ctx, query) {
+  const { lang } = ctx;
+  const branches = await getBranches();
+  const rows = branches.map((b) => `<tr>
+    <td><b>${esc(b.name_ar)}</b>${b.name_en ? `<br><span class="hint">${esc(b.name_en)}</span>` : ''}</td>
+    <td>${statusBadge(lang, b.is_open)}</td>
+    <td>${b.sort_order}</td>
+    <td><div class="row-flex">
+      <a class="btn btn-small btn-secondary" href="/admin/branches/${b.id}/edit">${esc(t(lang, 'edit'))}</a>
+      <form class="inline-form" method="post" action="/admin/branches/${b.id}/toggle">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-secondary" type="submit">${esc(b.is_open ? t(lang, 'close_branch') : t(lang, 'open_branch'))}</button>
+      </form>
+      <form class="inline-form" method="post" action="/admin/branches/${b.id}/delete"
+            onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_delete_branch'))})">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'del'))}</button>
+      </form>
+    </div></td>
+  </tr>`).join('');
+  const body = `${flashFromQuery(lang, query)}
+<div class="card table-scroll">
+<table class="data">
+<tr><th>${esc(t(lang, 'branch'))}</th><th></th><th>${esc(t(lang, 'sort_order'))}</th><th></th></tr>
+${rows}
+</table>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'add_branch'))}</h3>
+<form method="post" action="/admin/branches">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'branch_name_ar'))}</label>
+    <input type="text" name="name_ar" required></div>
+    <div><label>${esc(t(lang, 'branch_name_en'))}</label>
+    <input type="text" name="name_en"></div>
+  </div>
+  <label>${esc(t(lang, 'sort_order'))}</label>
+  <input type="number" name="sort_order" value="${branches.length + 1}">
+  <button class="btn" type="submit">${esc(t(lang, 'add'))}</button>
+</form>
+</div>`;
+  return adminLayout(lang, t(lang, 'branches'), 'branches', body, ctx);
+}
+
+async function branchEditPage(ctx, branch, query) {
+  const { lang } = ctx;
+  const hours = await getHours(branch.id);
+  const hourRows = [0, 1, 2, 3, 4, 5, 6].map((wd) => {
+    const h = hours[wd] || { open_time: '09:00', close_time: '23:59', is_closed: 0 };
+    return `<tr>
+      <td><b>${esc(STR[lang].weekdays[wd])}</b></td>
+      <td><input type="time" name="open_${wd}" value="${esc(h.open_time)}"></td>
+      <td><input type="time" name="close_${wd}" value="${esc(h.close_time)}"></td>
+      <td><label style="margin:0;font-weight:600">
+        <input type="checkbox" name="closed_${wd}" value="1"${h.is_closed ? ' checked' : ''}>
+        ${esc(t(lang, 'closed_day'))}</label></td>
+    </tr>`;
+  }).join('');
+  const body = `${flashFromQuery(lang, query)}
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'edit_branch'))}: ${esc(localName(branch, lang))}</h3>
+<form method="post" action="/admin/branches/${branch.id}">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'branch_name_ar'))}</label>
+    <input type="text" name="name_ar" value="${esc(branch.name_ar)}" required></div>
+    <div><label>${esc(t(lang, 'branch_name_en'))}</label>
+    <input type="text" name="name_en" value="${esc(branch.name_en)}"></div>
+  </div>
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'sort_order'))}</label>
+    <input type="number" name="sort_order" value="${branch.sort_order}"></div>
+    <div><label>${esc(t(lang, 'open'))} / ${esc(t(lang, 'closed'))}</label>
+    <select name="is_open">
+      <option value="1"${branch.is_open ? ' selected' : ''}>${esc(t(lang, 'open_now'))}</option>
+      <option value="0"${!branch.is_open ? ' selected' : ''}>${esc(t(lang, 'closed_now'))}</option>
+    </select></div>
+  </div>
+  <h3>${esc(t(lang, 'opening_hours'))}</h3>
+  <div class="table-scroll"><table class="data">
+    <tr><th></th><th>${esc(t(lang, 'open'))}</th><th>${esc(t(lang, 'closed'))}</th><th></th></tr>
+    ${hourRows}
+  </table></div>
+  <button class="btn" type="submit">${esc(t(lang, 'save'))}</button>
+</form>
+</div>
+<p><a href="/admin/branches">← ${esc(t(lang, 'branches'))}</a></p>`;
+  return adminLayout(lang, t(lang, 'edit_branch'), 'branches', body, ctx);
+}
+
+async function servicesAdminPage(ctx, query) {
+  const { lang } = ctx;
+  const services = await dbAll('SELECT * FROM services ORDER BY sort_order, id');
+  const rows = services.map((s) => `<tr>
+    <td>
+      <form method="post" action="/admin/services/${s.id}">
+        ${csrfField(ctx)}
+        <div class="row-flex">
+          <input class="grow" type="text" name="name_ar" value="${esc(s.name_ar)}" required
+                 aria-label="${esc(t(lang, 'service_name_ar'))}">
+          <input class="grow" type="text" name="name_en" value="${esc(s.name_en)}"
+                 aria-label="${esc(t(lang, 'service_name_en'))}">
+          <input type="number" name="sort_order" value="${s.sort_order}" style="width:80px"
+                 aria-label="${esc(t(lang, 'sort_order'))}">
+          <button class="btn btn-small" type="submit">${esc(t(lang, 'save'))}</button>
+        </div>
+      </form>
+    </td>
+    <td>
+      <form class="inline-form" method="post" action="/admin/services/${s.id}/delete"
+            onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_delete_service'))})">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'del'))}</button>
+      </form>
+    </td>
+  </tr>`).join('');
+  const body = `${flashFromQuery(lang, query)}
+<div class="card table-scroll">
+<table class="data">${rows}</table>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'add_service'))}</h3>
+<form method="post" action="/admin/services">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'service_name_ar'))}</label>
+    <input type="text" name="name_ar" required></div>
+    <div><label>${esc(t(lang, 'service_name_en'))}</label>
+    <input type="text" name="name_en"></div>
+  </div>
+  <label>${esc(t(lang, 'sort_order'))}</label>
+  <input type="number" name="sort_order" value="${services.length + 1}">
+  <button class="btn" type="submit">${esc(t(lang, 'add'))}</button>
+</form>
+</div>`;
+  return adminLayout(lang, t(lang, 'services'), 'services', body, ctx);
+}
+
+async function queuePage(ctx, branch, query, mode = 'admin') {
+  const { lang } = ctx;
+  const today = todayStr();
+  const base = mode === 'staff' ? '/staff' : '/admin';
+  const branches = (await getBranches()).filter((b) => canAccessBranch(ctx, b.id));
+  const tabs = branches.length > 1 ? branches.map((b) =>
+    `<a href="${base}/queue/${b.id}" class="${b.id === branch.id ? 'active' : ''}">${esc(localName(b, lang))}</a>`
+  ).join('') : '';
+  const serving = await servingTicket(branch.id, today);
+  const waiting = await dbAll("SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number", branch.id, today);
+  const finished = await dbAll(`SELECT * FROM tickets WHERE branch_id = ? AND day = ?
+     AND status IN ('done','noshow','cancelled') ORDER BY number DESC LIMIT 30`, branch.id, today);
+  const svcName = (tk) => lang === 'en' ? (tk.service_name_en || tk.service_name_ar) : tk.service_name_ar;
+  const waitingRows = waiting.map((tk) => `<tr>
+    <td><b style="font-size:20px">${tk.number}</b></td>
+    <td>${esc(svcName(tk))}</td>
+    <td dir="ltr">${esc(tk.mobile)}</td>
+    <td>${minutesAgo(tk.created_at)} ${esc(t(lang, 'minute'))}</td>
+    <td>
+      <form class="inline-form" method="post" action="${base}/ticket/${tk.id}/cancel">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-secondary" type="submit">${esc(t(lang, 'cancel_btn'))}</button>
+      </form>
+    </td>
+  </tr>`).join('');
+  const finishedRows = finished.map((tk) => `<tr>
+    <td>${tk.number}</td><td>${esc(svcName(tk))}</td><td dir="ltr">${esc(tk.mobile)}</td>
+    <td>${esc(t(lang, 'status_' + tk.status))}</td>
+    <td>${tk.served_by ? esc(tk.served_by) : '—'}</td>
+  </tr>`).join('');
+  const body = `${flashFromQuery(lang, query)}
+${tabs ? `<nav class="admin-nav">${tabs}</nav>` : ''}
+<div class="card ticket ${serving ? 'serving' : ''}">
+  <div class="lbl">${esc(t(lang, 'current_serving'))} — ${esc(localName(branch, lang))} ${statusBadge(lang, branch.is_open)}</div>
+  <div class="big">${serving ? serving.number : '—'}</div>
+  ${serving
+    ? `<div class="state">${esc(svcName(serving))} · <span dir="ltr">${esc(serving.mobile)}</span></div>
+       ${serving.served_by ? `<div class="hint">${esc(t(lang, 'served_by'))}: <b>${esc(serving.served_by)}</b></div>` : ''}
+       <div class="row-flex" style="justify-content:center;margin-top:14px">
+         <form class="inline-form" method="post" action="${base}/ticket/${serving.id}/done">
+           ${csrfField(ctx)}<button class="btn btn-small" type="submit">${esc(t(lang, 'done_btn'))}</button>
+         </form>
+         <form class="inline-form" method="post" action="${base}/ticket/${serving.id}/noshow">
+           ${csrfField(ctx)}<button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'noshow_btn'))}</button>
+         </form>
+       </div>`
+    : `<div class="state">${esc(t(lang, 'nobody_serving'))}</div>`}
+  <form method="post" action="${base}/queue/${branch.id}/next">
+    ${csrfField(ctx)}
+    <button class="btn btn-lime" type="submit" ${waiting.length ? '' : 'disabled'}>
+      ${esc(t(lang, 'call_next'))}${waiting.length ? ` (${waiting[0].number})` : ''}
+    </button>
+  </form>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'waiting_list'))} (${waiting.length})</h3>
+${waiting.length
+  ? `<div class="table-scroll"><table class="data">
+     <tr><th>${esc(t(lang, 'number'))}</th><th>${esc(t(lang, 'service'))}</th>
+     <th>${esc(t(lang, 'mobile'))}</th><th>${esc(t(lang, 'waited'))}</th><th></th></tr>
+     ${waitingRows}</table></div>`
+  : `<p class="sub">${esc(t(lang, 'no_waiting'))}</p>`}
+</div>
+${finished.length ? `<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'today_finished'))}</h3>
+<div class="table-scroll"><table class="data">
+<tr><th>${esc(t(lang, 'number'))}</th><th>${esc(t(lang, 'service'))}</th>
+<th>${esc(t(lang, 'mobile'))}</th><th></th><th>${esc(t(lang, 'served_by_short'))}</th></tr>
+${finishedRows}</table></div>
+</div>` : ''}
+<script>
+(function(){
+  var branchId = ${branch.id};
+  var last = null;
+  function poll(){
+    fetch('/api/${mode}/queue/' + branchId).then(function(r){ return r.json(); }).then(function(d){
+      var sig = JSON.stringify(d);
+      if(last !== null && sig !== last) location.reload();
+      last = sig;
+    }).catch(function(){});
+  }
+  poll();
+  setInterval(poll, 8000);
+})();
+</script>`;
+  return mode === 'staff'
+    ? staffLayout(lang, t(lang, 'queue_control'), 'queue_control', body, ctx)
+    : adminLayout(lang, t(lang, 'queue_control'), 'queue', body, ctx);
+}
+
+async function appointmentsAdminPage(ctx, query, mode = 'admin') {
+  const { lang } = ctx;
+  const today = todayStr();
+  const base = mode === 'staff' ? '/staff' : '/admin';
+  const branches = (await getBranches()).filter((b) => canAccessBranch(ctx, b.id));
+  const lockedBranch = (ctx.user && ctx.user.role === 'employee' && !ctx.user.all_branches)
+    ? ctx.user.branch_id : null;
+  let branchFilter = lockedBranch != null ? lockedBranch
+    : (query.branch ? Number(query.branch) : null);
+  if (branchFilter != null && !canAccessBranch(ctx, branchFilter)) branchFilter = -1;
+  let sql = `SELECT a.*, b.name_ar AS branch_ar, b.name_en AS branch_en
+             FROM appointments a JOIN branches b ON b.id = a.branch_id
+             WHERE a.status = 'booked' AND a.date >= ?`;
+  const args = [today];
+  if (branchFilter) { sql += ' AND a.branch_id = ?'; args.push(branchFilter); }
+  sql += ' ORDER BY a.date, a.time, a.number';
+  const appts = await dbAll(sql, ...args);
+  const svcName = (a) => lang === 'en' ? (a.service_name_en || a.service_name_ar) : a.service_name_ar;
+  const rows = appts.map((a) => `<tr>
+    <td><b>${a.number}</b></td>
+    <td>${esc(lang === 'en' ? (a.branch_en || a.branch_ar) : a.branch_ar)}</td>
+    <td>${esc(fmtDate(a.date, lang))}<br>${esc(fmtTime12(a.time, lang))}</td>
+    <td>${esc(svcName(a))}</td>
+    <td dir="ltr">${esc(a.mobile)}</td>
+    <td><div class="row-flex">
+      <form class="inline-form" method="post" action="${base}/appointment/${a.id}/pull">
+        ${csrfField(ctx)}
+        <button class="btn btn-small" type="submit">${esc(t(lang, 'pull_to_queue'))}</button>
+      </form>
+      <form class="inline-form" method="post" action="${base}/appointment/${a.id}/cancel"
+            onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_cancel'))})">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'cancel_btn'))}</button>
+      </form>
+    </div></td>
+  </tr>`).join('');
+  const filterOptions = `<option value="">${esc(t(lang, 'all_branches'))}</option>` +
+    branches.map((b) =>
+      `<option value="${b.id}"${branchFilter === b.id ? ' selected' : ''}>${esc(localName(b, lang))}</option>`
+    ).join('');
+  const body = `${flashFromQuery(lang, query)}
+${lockedBranch == null ? `<div class="card">
+<form method="get" action="${base}/appointments">
+  <div class="row-flex">
+    <select name="branch" class="grow" onchange="this.form.submit()">${filterOptions}</select>
+  </div>
+</form>
+</div>` : ''}
+<div class="card table-scroll">
+${appts.length
+  ? `<table class="data">
+     <tr><th>${esc(t(lang, 'appt_number'))}</th><th>${esc(t(lang, 'branch'))}</th>
+     <th>${esc(t(lang, 'date'))}</th><th>${esc(t(lang, 'service'))}</th>
+     <th>${esc(t(lang, 'mobile'))}</th><th></th></tr>
+     ${rows}</table>`
+  : `<p class="sub">${esc(t(lang, 'no_appointments'))}</p>`}
+</div>`;
+  return mode === 'staff'
+    ? staffLayout(lang, t(lang, 'appointments'), 'appointments', body, ctx)
+    : adminLayout(lang, t(lang, 'appointments'), 'appointments', body, ctx);
+}
+
+function settingsPage(ctx, query, error) {
+  const { lang } = ctx;
+  const body = `${flashFromQuery(lang, query)}${alertHtml('error', error)}
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'settings'))}</h3>
+<form method="post" action="/admin/settings">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'brand_name_ar'))}</label>
+    <input type="text" name="brand_ar" value="${esc(getSetting('brand_ar'))}" required></div>
+    <div><label>${esc(t(lang, 'brand_name_en'))}</label>
+    <input type="text" name="brand_en" value="${esc(getSetting('brand_en'))}"></div>
+    <div><label>${esc(t(lang, 'tagline_ar'))}</label>
+    <input type="text" name="tagline_ar" value="${esc(getSetting('tagline_ar'))}"></div>
+    <div><label>${esc(t(lang, 'tagline_en'))}</label>
+    <input type="text" name="tagline_en" value="${esc(getSetting('tagline_en'))}"></div>
+  </div>
+  <button class="btn" type="submit">${esc(t(lang, 'save'))}</button>
+</form>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'change_password'))}</h3>
+<form method="post" action="/admin/settings/password">
+  ${csrfField(ctx)}
+  <label>${esc(t(lang, 'current_password'))}</label>
+  <input type="password" name="current_password" autocomplete="current-password" required>
+  <label>${esc(t(lang, 'new_password'))}</label>
+  <input type="password" name="new_password" autocomplete="new-password" required>
+  <label>${esc(t(lang, 'password_confirm'))}</label>
+  <input type="password" name="new_password2" autocomplete="new-password" required>
+  <button class="btn" type="submit">${esc(t(lang, 'save'))}</button>
+</form>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'data_tools'))}</h3>
+<p><b>${esc(t(lang, 'reset_today'))}</b><br><span class="hint">${esc(t(lang, 'reset_today_desc'))}</span></p>
+<form method="post" action="/admin/data/reset-today"
+      onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_reset'))})">
+  ${csrfField(ctx)}
+  <button class="btn btn-secondary" type="submit">${esc(t(lang, 'reset_today'))}</button>
+</form>
+<p style="margin-top:22px"><b>${esc(t(lang, 'clear_all'))}</b><br><span class="hint">${esc(t(lang, 'clear_all_desc'))}</span></p>
+<form method="post" action="/admin/data/clear-all"
+      onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_clear'))})">
+  ${csrfField(ctx)}
+  <button class="btn btn-danger" type="submit">${esc(t(lang, 'clear_all'))}</button>
+</form>
+</div>`;
+  return adminLayout(lang, t(lang, 'settings'), 'settings', body, ctx);
+}
+
+// ---------- employees (admin) ----------
+async function branchSelectOptions(lang, selected) {
+  // selected: 'all' or branch id
+  const branches = await getBranches();
+  return `<option value="all"${selected === 'all' ? ' selected' : ''}>${esc(t(lang, 'all_branches'))}</option>` +
+    branches.map((b) =>
+      `<option value="${b.id}"${String(selected) === String(b.id) ? ' selected' : ''}>${esc(localName(b, lang))}</option>`
+    ).join('');
+}
+async function employeeBranchLabel(lang, emp) {
+  if (emp.all_branches) return t(lang, 'all_branches');
+  if (emp.branch_id == null) return '—';
+  const b = await getBranch(emp.branch_id);
+  return b ? localName(b, lang) : '—';
+}
+async function employeesAdminPage(ctx, query, error) {
+  const { lang } = ctx;
+  const employees = await dbAll('SELECT * FROM employees ORDER BY name, id');
+  const branches = await getBranches();
+  const rows = (await Promise.all(employees.map(async (e) => `<tr>
+    <td><b>${esc(e.name)}</b><br><span class="hint" dir="ltr">${esc(e.username)}</span></td>
+    <td>${esc(await employeeBranchLabel(lang, e))}</td>
+    <td>${e.active
+      ? `<span class="badge badge-open"><span class="dot"></span>${esc(t(lang, 'active'))}</span>`
+      : `<span class="badge badge-closed"><span class="dot"></span>${esc(t(lang, 'disabled'))}</span>`}</td>
+    <td><div class="row-flex">
+      <a class="btn btn-small btn-secondary" href="/admin/employees/${e.id}/edit">${esc(t(lang, 'edit'))}</a>
+      <form class="inline-form" method="post" action="/admin/employees/${e.id}/toggle">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-secondary" type="submit">${esc(e.active ? t(lang, 'disable') : t(lang, 'enable'))}</button>
+      </form>
+      <form class="inline-form" method="post" action="/admin/employees/${e.id}/delete"
+            onsubmit="return confirm(${JSON.stringify(t(lang, 'confirm_delete_employee'))})">
+        ${csrfField(ctx)}
+        <button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'del'))}</button>
+      </form>
+    </div></td>
+  </tr>`))).join('');
+  const body = `${flashFromQuery(lang, query)}${alertHtml('error', error)}
+<p class="sub">${esc(t(lang, 'employee_hint'))}</p>
+<div class="card table-scroll">
+${employees.length
+  ? `<table class="data">
+     <tr><th>${esc(t(lang, 'employee_name'))}</th><th>${esc(t(lang, 'assigned_branch'))}</th><th></th><th></th></tr>
+     ${rows}</table>`
+  : `<p class="sub">${esc(t(lang, 'no_employees'))}</p>`}
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'add_employee'))}</h3>
+<form method="post" action="/admin/employees">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'employee_name'))}</label>
+    <input type="text" name="name" required></div>
+    <div><label>${esc(t(lang, 'username'))}</label>
+    <input type="text" name="username" autocomplete="off" required></div>
+    <div><label>${esc(t(lang, 'initial_password'))}</label>
+    <input type="password" name="password" autocomplete="new-password" required></div>
+    <div><label>${esc(t(lang, 'assigned_branch'))}</label>
+    <select name="branch">${await branchSelectOptions(lang, branches[0] ? branches[0].id : 'all')}</select></div>
+  </div>
+  <button class="btn" type="submit">${esc(t(lang, 'add'))}</button>
+</form>
+</div>`;
+  return adminLayout(lang, t(lang, 'employees'), 'employees', body, ctx);
+}
+async function employeeEditPage(ctx, emp, query, error) {
+  const { lang } = ctx;
+  const selected = emp.all_branches ? 'all' : emp.branch_id;
+  const body = `${flashFromQuery(lang, query)}${alertHtml('error', error)}
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'edit_employee'))}: ${esc(emp.name)}
+  <span class="hint" dir="ltr">(${esc(emp.username)})</span></h3>
+<form method="post" action="/admin/employees/${emp.id}">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'employee_name'))}</label>
+    <input type="text" name="name" value="${esc(emp.name)}" required></div>
+    <div><label>${esc(t(lang, 'assigned_branch'))}</label>
+    <select name="branch">${await branchSelectOptions(lang, selected)}</select></div>
+  </div>
+  <label style="font-weight:600">
+    <input type="checkbox" name="active" value="1"${emp.active ? ' checked' : ''}>
+    ${esc(t(lang, 'active'))}
+  </label>
+  <button class="btn" type="submit">${esc(t(lang, 'save'))}</button>
+</form>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'reset_password'))}</h3>
+<form method="post" action="/admin/employees/${emp.id}/reset-password">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label>${esc(t(lang, 'new_password'))}</label>
+    <input type="password" name="password" autocomplete="new-password" required></div>
+    <div><label>${esc(t(lang, 'password_confirm'))}</label>
+    <input type="password" name="password2" autocomplete="new-password" required></div>
+  </div>
+  <button class="btn btn-secondary" type="submit">${esc(t(lang, 'save'))}</button>
+</form>
+</div>
+<p><a href="/admin/employees">← ${esc(t(lang, 'employees'))}</a></p>`;
+  return adminLayout(lang, t(lang, 'edit_employee'), 'employees', body, ctx);
+}
+async function parseBranchChoice(value) {
+  if (value === 'all') return { branch_id: null, all_branches: 1 };
+  const branch = await getBranch(Number(value));
+  if (!branch) return null;
+  return { branch_id: branch.id, all_branches: 0 };
+}
+
+// ---------- staff pages ----------
+function staffPasswordPage(ctx, query, error) {
+  const { lang } = ctx;
+  const body = `${flashFromQuery(lang, query)}${alertHtml('error', error)}
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'change_my_password'))}</h3>
+<form method="post" action="/staff/password">
+  ${csrfField(ctx)}
+  <label>${esc(t(lang, 'current_password'))}</label>
+  <input type="password" name="current_password" autocomplete="current-password" required>
+  <label>${esc(t(lang, 'new_password'))}</label>
+  <input type="password" name="new_password" autocomplete="new-password" required>
+  <label>${esc(t(lang, 'password_confirm'))}</label>
+  <input type="password" name="new_password2" autocomplete="new-password" required>
+  <button class="btn" type="submit">${esc(t(lang, 'save'))}</button>
+</form>
+</div>`;
+  return staffLayout(lang, t(lang, 'change_my_password'), 'change_my_password', body, ctx);
+}
+function staffNoBranchPage(ctx) {
+  const { lang } = ctx;
+  const body = `<div class="card" style="text-align:center">
+<p style="font-size:18px;font-weight:800">${esc(t(lang, 'no_branch_assigned'))}</p>
+</div>`;
+  return staffLayout(lang, t(lang, 'staff_panel'), 'queue_control', body, ctx);
+}
+
+// ---------- routing ----------
+const routes = [];
+function route(method, pattern, handler) {
+  const paramNames = [];
+  const regex = new RegExp('^' + pattern.replace(/:[a-zA-Z]+/g, (m) => {
+    paramNames.push(m.slice(1));
+    return '([^/]+)';
+  }) + '$');
+  routes.push({ method, regex, paramNames, handler });
+}
+
+// customer
+route('GET', '/', async (req, res, p, q, b, ctx) => sendHtml(res, 200, await homePage(ctx)));
+route('GET', '/branch/:id', async (req, res, p, q, b, ctx) => {
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  return sendHtml(res, 200, await branchPage(ctx, branch));
+});
+route('POST', '/branch/:id/book', bookTicketHandler);
+route('GET', '/branch/:id/appointments', async (req, res, p, q, b, ctx) => {
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  return sendHtml(res, 200, await appointmentsPage(ctx, branch));
+});
+route('POST', '/branch/:id/appointments', bookAppointmentHandler);
+route('GET', '/ticket/:token', async (req, res, p, q, b, ctx) => {
+  const ticket = await dbGet('SELECT * FROM tickets WHERE token = ?', p.token);
+  if (!ticket) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  return sendHtml(res, 200, await ticketPage(ctx, ticket, q));
+});
+route('POST', '/ticket/:token/cancel', async (req, res, p, q, b, ctx) => {
+  const ticket = await dbGet('SELECT * FROM tickets WHERE token = ?', p.token);
+  if (!ticket) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  if (ticket.status === 'waiting') {
+    await dbRun("UPDATE tickets SET status = 'cancelled', finished_at = ? WHERE id = ?", new Date().toISOString(), ticket.id);
+  }
+  return redirect(res, `/ticket/${ticket.token}`);
+});
+route('GET', '/appointment/:token', async (req, res, p, q, b, ctx) => {
+  const appt = await dbGet('SELECT * FROM appointments WHERE token = ?', p.token);
+  if (!appt) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  return sendHtml(res, 200, await appointmentPage(ctx, appt));
+});
+route('POST', '/appointment/:token/cancel', async (req, res, p, q, b, ctx) => {
+  const appt = await dbGet('SELECT * FROM appointments WHERE token = ?', p.token);
+  if (!appt) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  if (appt.status === 'booked') {
+    await dbRun("UPDATE appointments SET status = 'cancelled' WHERE id = ?", appt.id);
+  }
+  return redirect(res, `/appointment/${appt.token}`);
+});
+route('GET', '/display', async (req, res, p, q, b, ctx) => {
+  const { lang } = ctx;
+  const cards = (await getBranches()).map((br) =>
+    `<a class="card branch-card" href="/display/${br.id}">
+       <span class="name">${esc(localName(br, lang))}</span>
+       <span class="chev">${CHEV_SVG}</span>
+     </a>`).join('');
+  return sendHtml(res, 200, layout(lang, t(lang, 'display_screen'),
+    `<h1>${esc(t(lang, 'display_screen'))}</h1>${cards}`));
+});
+route('GET', '/display/:id', async (req, res, p, q, b, ctx) => {
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return sendHtml(res, 404, layout(ctx.lang, '404', `<div class="card">${esc(t(ctx.lang, 'err_not_found'))}</div>`));
+  return sendHtml(res, 200, displayPage(ctx, branch));
+});
+
+// JSON APIs
+route('GET', '/api/ticket/:token', async (req, res, p) => {
+  const ticket = await dbGet('SELECT * FROM tickets WHERE token = ?', p.token);
+  if (!ticket) return sendJson(res, 404, { error: 'not_found' });
+  const serving = await servingTicket(ticket.branch_id, ticket.day);
+  return sendJson(res, 200, {
+    number: ticket.number,
+    status: ticket.status,
+    ahead: await ticketAhead(ticket),
+    nowServing: serving ? serving.number : null,
+  });
+});
+route('GET', '/api/branch/:id/slots', async (req, res, p, q) => {
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return sendJson(res, 404, { error: 'not_found' });
+  const date = String(q.date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return sendJson(res, 400, { error: 'bad_date' });
+  return sendJson(res, 200, { slots: await slotsFor(branch.id, date) });
+});
+route('GET', '/api/display/:id', async (req, res, p) => {
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return sendJson(res, 404, { error: 'not_found' });
+  const today = todayStr();
+  const serving = await servingTicket(branch.id, today);
+  const next = (await dbAll("SELECT number FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number LIMIT 5", branch.id, today)).map((r) => r.number);
+  return sendJson(res, 200, { current: serving ? serving.number : null, next });
+});
+async function queueApiHandler(req, res, p, q, b, ctx) {
+  if (!ctx.user) return sendJson(res, 401, { error: 'unauthorized' });
+  if (!canAccessBranch(ctx, Number(p.id))) return sendJson(res, 403, { error: 'forbidden' });
+  const today = todayStr();
+  const rows = await dbAll(`SELECT id, number, status, served_by FROM tickets
+     WHERE branch_id = ? AND day = ? AND status IN ('waiting','serving') ORDER BY number`, Number(p.id), today);
+  return sendJson(res, 200, { tickets: rows });
+}
+route('GET', '/api/admin/queue/:id', async (req, res, p, q, b, ctx) => {
+  if (!ctx.admin) return sendJson(res, 401, { error: 'unauthorized' });
+  return queueApiHandler(req, res, p, q, b, ctx);
+});
+route('GET', '/api/staff/queue/:id', queueApiHandler);
+
+// admin auth
+route('GET', '/admin/setup', async (req, res, p, q, b, ctx) => {
+  if (await adminExists()) return redirect(res, ctx.admin ? '/admin' : '/admin/login');
+  return sendHtml(res, 200, setupPage(ctx));
+});
+route('POST', '/admin/setup', setupHandler);
+route('GET', '/admin/login', async (req, res, p, q, b, ctx) => {
+  if (!await adminExists()) return redirect(res, '/admin/setup');
+  if (ctx.admin) return redirect(res, '/admin');
+  if (ctx.employee) return redirect(res, '/staff');
+  return sendHtml(res, 200, loginPage(ctx));
+});
+route('POST', '/admin/login', loginHandler);
+route('POST', '/admin/logout', async (req, res, p, q, b, ctx) => {
+  if (ctx.user && !guardCsrf(req, res, ctx, b)) return;
+  return redirect(res, '/', [cookieHeader('session', '', { maxAge: 0, secure: isHttps(req) })]);
+});
+
+// admin pages + actions
+route('GET', '/admin', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendHtml(res, 200, await dashboardPage(ctx, q));
+});
+route('GET', '/admin/branches', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendHtml(res, 200, await branchesAdminPage(ctx, q));
+});
+route('POST', '/admin/branches', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const nameAr = String(b.name_ar || '').trim();
+  if (!nameAr) return redirect(res, '/admin/branches');
+  const branchId = await dbInsert(
+    'INSERT INTO branches (name_ar, name_en, is_open, sort_order, created_at) VALUES (?, ?, 1, ?, ?)',
+    nameAr, String(b.name_en || '').trim(), Number(b.sort_order) || 0, new Date().toISOString());
+  for (let d = 0; d < 7; d++) {
+    await dbRun(
+      'INSERT INTO branch_hours (branch_id, weekday, open_time, close_time, is_closed) VALUES (?, ?, ?, ?, 0)',
+      branchId, d, '09:00', '23:59');
+  }
+  return redirect(res, `/admin/branches/${branchId}/edit?ok=saved`);
+});
+route('GET', '/admin/branches/:id/edit', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return redirect(res, '/admin/branches');
+  return sendHtml(res, 200, await branchEditPage(ctx, branch, q));
+});
+route('POST', '/admin/branches/:id', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return redirect(res, '/admin/branches');
+  const nameAr = String(b.name_ar || '').trim() || branch.name_ar;
+  await dbRun('UPDATE branches SET name_ar = ?, name_en = ?, is_open = ?, sort_order = ? WHERE id = ?', nameAr, String(b.name_en || '').trim(), b.is_open === '1' ? 1 : 0,
+         Number(b.sort_order) || 0, branch.id);
+  for (let d = 0; d < 7; d++) {
+    const open = /^\d{2}:\d{2}$/.test(b['open_' + d] || '') ? b['open_' + d] : '09:00';
+    const close = /^\d{2}:\d{2}$/.test(b['close_' + d] || '') ? b['close_' + d] : '23:59';
+    await dbRun(
+      `INSERT INTO branch_hours (branch_id, weekday, open_time, close_time, is_closed)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(branch_id, weekday) DO UPDATE SET
+         open_time = excluded.open_time, close_time = excluded.close_time, is_closed = excluded.is_closed`,
+      branch.id, d, open, close, b['closed_' + d] ? 1 : 0);
+  }
+  return redirect(res, `/admin/branches/${branch.id}/edit?ok=saved`);
+});
+route('POST', '/admin/branches/:id/toggle', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const branch = await getBranch(Number(p.id));
+  if (branch) {
+    await dbRun('UPDATE branches SET is_open = ? WHERE id = ?', branch.is_open ? 0 : 1, branch.id);
+  }
+  const back = req.headers.referer && req.headers.referer.includes('/admin/branches')
+    ? '/admin/branches' : '/admin';
+  return redirect(res, back + '?ok=done');
+});
+route('POST', '/admin/branches/:id/delete', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await dbRun('DELETE FROM branches WHERE id = ?', Number(p.id));
+  return redirect(res, '/admin/branches?ok=done');
+});
+
+route('GET', '/admin/services', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendHtml(res, 200, await servicesAdminPage(ctx, q));
+});
+route('POST', '/admin/services', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const nameAr = String(b.name_ar || '').trim();
+  if (nameAr) {
+    await dbRun('INSERT INTO services (name_ar, name_en, sort_order) VALUES (?, ?, ?)', nameAr, String(b.name_en || '').trim(), Number(b.sort_order) || 0);
+  }
+  return redirect(res, '/admin/services?ok=saved');
+});
+route('POST', '/admin/services/:id', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const nameAr = String(b.name_ar || '').trim();
+  if (nameAr) {
+    await dbRun('UPDATE services SET name_ar = ?, name_en = ?, sort_order = ? WHERE id = ?', nameAr, String(b.name_en || '').trim(), Number(b.sort_order) || 0, Number(p.id));
+  }
+  return redirect(res, '/admin/services?ok=saved');
+});
+route('POST', '/admin/services/:id/delete', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await dbRun('DELETE FROM services WHERE id = ?', Number(p.id));
+  return redirect(res, '/admin/services?ok=done');
+});
+
+// queue + appointment actions, shared by admin ('admin') and employees ('staff')
+async function guardMode(req, res, ctx, body, mode) {
+  const ok = await (mode === 'admin' ? await requireAdmin(req, res, ctx) : await requireStaff(req, res, ctx));
+  if (!ok) return false;
+  if (body !== undefined && !guardCsrf(req, res, ctx, body)) return false;
+  return true;
+}
+function queuePageHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, undefined, mode)) return;
+    const branch = await getBranch(Number(p.id));
+    if (!branch) return redirect(res, mode === 'staff' ? '/staff' : '/admin');
+    if (!requireBranchScope(req, res, ctx, branch.id)) return;
+    return sendHtml(res, 200, await queuePage(ctx, branch, q, mode));
+  };
+}
+function callNextHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, b, mode)) return;
+    const branch = await getBranch(Number(p.id));
+    if (!branch) return redirect(res, mode === 'staff' ? '/staff' : '/admin');
+    if (!requireBranchScope(req, res, ctx, branch.id)) return;
+    const today = todayStr();
+    const now = new Date().toISOString();
+    await withLock(() => dbTx(async (tx) => {
+      await tx.run(
+        `UPDATE tickets SET status = 'done', finished_at = ?,
+           served_by = COALESCE(served_by, ?)
+         WHERE branch_id = ? AND day = ? AND status = 'serving'`,
+        now, ctx.user.name, branch.id, today);
+      const next = await tx.get(
+        "SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number LIMIT 1",
+        branch.id, today);
+      if (next) {
+        await tx.run(
+          "UPDATE tickets SET status = 'serving', called_at = ?, served_by = ? WHERE id = ?",
+          now, ctx.user.name, next.id);
+      }
+    }));
+    return redirect(res, `/${mode}/queue/${branch.id}`);
+  };
+}
+function ticketAction(mode, status) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, b, mode)) return;
+    const ticket = await dbGet('SELECT * FROM tickets WHERE id = ?', Number(p.id));
+    if (!ticket) return redirect(res, mode === 'staff' ? '/staff' : '/admin');
+    if (!requireBranchScope(req, res, ctx, ticket.branch_id)) return;
+    await dbRun(`UPDATE tickets SET status = ?, finished_at = ?,
+         served_by = COALESCE(served_by, ?) WHERE id = ?`, status, new Date().toISOString(), ctx.user.name, ticket.id);
+    return redirect(res, `/${mode}/queue/${ticket.branch_id}`);
+  };
+}
+function appointmentsPageHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, undefined, mode)) return;
+    return sendHtml(res, 200, await appointmentsAdminPage(ctx, q, mode));
+  };
+}
+function appointmentCancelHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, b, mode)) return;
+    const appt = await dbGet('SELECT * FROM appointments WHERE id = ?', Number(p.id));
+    if (appt) {
+      if (!requireBranchScope(req, res, ctx, appt.branch_id)) return;
+      await dbRun("UPDATE appointments SET status = 'cancelled' WHERE id = ? AND status = 'booked'", appt.id);
+    }
+    return redirect(res, `/${mode}/appointments?ok=done`);
+  };
+}
+function appointmentPullHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, b, mode)) return;
+    const appt = await dbGet('SELECT * FROM appointments WHERE id = ?', Number(p.id));
+    if (!appt || appt.status !== 'booked') return redirect(res, `/${mode}/appointments`);
+    if (!requireBranchScope(req, res, ctx, appt.branch_id)) return;
+    const branch = await getBranch(appt.branch_id);
+    const service = appt.service_id ? await getService(appt.service_id) : null;
+    const svc = service || {
+      id: null, name_ar: appt.service_name_ar, name_en: appt.service_name_en,
+    };
+    const { ticket } = await createTicket(branch, svc, appt.mobile);
+    await dbRun("UPDATE appointments SET status = 'arrived', ticket_id = ? WHERE id = ?", ticket.id, appt.id);
+    return redirect(res, `/${mode}/queue/${branch.id}?ok=done`);
+  };
+}
+for (const mode of ['admin', 'staff']) {
+  route('GET', `/${mode}/queue/:id`, queuePageHandler(mode));
+  route('POST', `/${mode}/queue/:id/next`, callNextHandler(mode));
+  route('POST', `/${mode}/ticket/:id/done`, ticketAction(mode, 'done'));
+  route('POST', `/${mode}/ticket/:id/noshow`, ticketAction(mode, 'noshow'));
+  route('POST', `/${mode}/ticket/:id/cancel`, ticketAction(mode, 'cancelled'));
+  route('GET', `/${mode}/appointments`, appointmentsPageHandler(mode));
+  route('POST', `/${mode}/appointment/:id/cancel`, appointmentCancelHandler(mode));
+  route('POST', `/${mode}/appointment/:id/pull`, appointmentPullHandler(mode));
+}
+
+// staff landing + own password
+route('GET', '/staff', async (req, res, p, q, b, ctx) => {
+  if (!await requireStaff(req, res, ctx)) return;
+  const accessible = (await getBranches()).filter((br) => canAccessBranch(ctx, br.id));
+  if (!accessible.length) return sendHtml(res, 200, staffNoBranchPage(ctx));
+  const target = (ctx.employee && !ctx.employee.all_branches && ctx.employee.branch_id != null)
+    ? ctx.employee.branch_id : accessible[0].id;
+  return redirect(res, `/staff/queue/${target}`);
+});
+route('GET', '/staff/password', async (req, res, p, q, b, ctx) => {
+  if (!await requireStaff(req, res, ctx)) return;
+  return sendHtml(res, 200, staffPasswordPage(ctx, q));
+});
+route('POST', '/staff/password', async (req, res, p, q, b, ctx) => {
+  if (!await requireStaff(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const { lang } = ctx;
+  const table = ctx.user.role === 'admin' ? 'admins' : 'employees';
+  const row = await dbGet(`SELECT * FROM ${table} WHERE id = ?`, ctx.user.id);
+  const current = String(b.current_password || '');
+  const next = String(b.new_password || '');
+  const next2 = String(b.new_password2 || '');
+  if (!row || !verifyPassword(current, row.salt, row.password_hash)) {
+    return sendHtml(res, 400, staffPasswordPage(ctx, {}, t(lang, 'err_current_password')));
+  }
+  if (next.length < 8) {
+    return sendHtml(res, 400, staffPasswordPage(ctx, {}, t(lang, 'err_password_short')));
+  }
+  if (next !== next2) {
+    return sendHtml(res, 400, staffPasswordPage(ctx, {}, t(lang, 'err_password_mismatch')));
+  }
+  const { salt, hash } = hashPassword(next);
+  if (ctx.user.role === 'employee') {
+    // bump session_version to invalidate other sessions, re-issue own cookie
+    await dbRun('UPDATE employees SET password_hash = ?, salt = ?, session_version = session_version + 1 WHERE id = ?', hash, salt, row.id);
+    const emp = await dbGet('SELECT session_version FROM employees WHERE id = ?', row.id);
+    const principal = { role: 'employee', id: row.id, session_version: emp.session_version };
+    return redirect(res, '/staff/password?ok=saved', [setSessionCookie(req, principal)]);
+  }
+  await dbRun('UPDATE admins SET password_hash = ?, salt = ? WHERE id = ?', hash, salt, row.id);
+  return redirect(res, '/staff/password?ok=saved');
+});
+
+// employees management (admin only)
+route('GET', '/admin/employees', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendHtml(res, 200, await employeesAdminPage(ctx, q));
+});
+route('POST', '/admin/employees', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const { lang } = ctx;
+  const name = String(b.name || '').trim();
+  const username = String(b.username || '').trim();
+  const password = String(b.password || '');
+  const choice = await parseBranchChoice(String(b.branch || 'all'));
+  const fail = async (err) => sendHtml(res, 400, await employeesAdminPage(ctx, {}, err));
+  if (!name) return fail(t(lang, 'err_name_required'));
+  if (username.length < 3) return fail(t(lang, 'err_username_short'));
+  if (await usernameTaken(username)) return fail(t(lang, 'err_username_taken'));
+  if (password.length < 8) return fail(t(lang, 'err_password_short'));
+  if (!choice) return fail(t(lang, 'err_not_found'));
+  const { salt, hash } = hashPassword(password);
+  await dbRun(`INSERT INTO employees (name, username, password_hash, salt, branch_id, all_branches, active, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`, name, username, hash, salt, choice.branch_id, choice.all_branches, new Date().toISOString());
+  return redirect(res, '/admin/employees?ok=saved');
+});
+route('GET', '/admin/employees/:id/edit', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  const emp = await dbGet('SELECT * FROM employees WHERE id = ?', Number(p.id));
+  if (!emp) return redirect(res, '/admin/employees');
+  return sendHtml(res, 200, await employeeEditPage(ctx, emp, q));
+});
+route('POST', '/admin/employees/:id', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const { lang } = ctx;
+  const emp = await dbGet('SELECT * FROM employees WHERE id = ?', Number(p.id));
+  if (!emp) return redirect(res, '/admin/employees');
+  const name = String(b.name || '').trim();
+  const choice = await parseBranchChoice(String(b.branch || 'all'));
+  const active = b.active ? 1 : 0;
+  if (!name) return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_name_required')));
+  if (!choice) return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_not_found')));
+  // disabling invalidates live sessions via session_version bump
+  const bump = emp.active && !active ? 1 : 0;
+  await dbRun(`UPDATE employees SET name = ?, branch_id = ?, all_branches = ?, active = ?,
+       session_version = session_version + ? WHERE id = ?`, name, choice.branch_id, choice.all_branches, active, bump, emp.id);
+  return redirect(res, `/admin/employees/${emp.id}/edit?ok=saved`);
+});
+route('POST', '/admin/employees/:id/toggle', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const emp = await dbGet('SELECT * FROM employees WHERE id = ?', Number(p.id));
+  if (emp) {
+    await dbRun('UPDATE employees SET active = ?, session_version = session_version + 1 WHERE id = ?', emp.active ? 0 : 1, emp.id);
+  }
+  return redirect(res, '/admin/employees?ok=done');
+});
+route('POST', '/admin/employees/:id/reset-password', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const { lang } = ctx;
+  const emp = await dbGet('SELECT * FROM employees WHERE id = ?', Number(p.id));
+  if (!emp) return redirect(res, '/admin/employees');
+  const password = String(b.password || '');
+  const password2 = String(b.password2 || '');
+  if (password.length < 8) {
+    return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_password_short')));
+  }
+  if (password !== password2) {
+    return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_password_mismatch')));
+  }
+  const { salt, hash } = hashPassword(password);
+  await dbRun(`UPDATE employees SET password_hash = ?, salt = ?,
+       session_version = session_version + 1 WHERE id = ?`, hash, salt, emp.id);
+  return redirect(res, `/admin/employees/${emp.id}/edit?ok=saved`);
+});
+route('POST', '/admin/employees/:id/delete', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await dbRun('DELETE FROM employees WHERE id = ?', Number(p.id));
+  return redirect(res, '/admin/employees?ok=done');
+});
+
+route('GET', '/admin/settings', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendHtml(res, 200, settingsPage(ctx, q));
+});
+route('POST', '/admin/settings', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await setSetting('brand_ar', String(b.brand_ar || '').trim() || getSetting('brand_ar'));
+  await setSetting('brand_en', String(b.brand_en || '').trim());
+  await setSetting('tagline_ar', String(b.tagline_ar || '').trim());
+  await setSetting('tagline_en', String(b.tagline_en || '').trim());
+  return redirect(res, '/admin/settings?ok=saved');
+});
+route('POST', '/admin/settings/password', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  const { lang } = ctx;
+  const admin = await dbGet('SELECT * FROM admins WHERE id = ?', ctx.admin.id);
+  const current = String(b.current_password || '');
+  const next = String(b.new_password || '');
+  const next2 = String(b.new_password2 || '');
+  if (!verifyPassword(current, admin.salt, admin.password_hash)) {
+    return sendHtml(res, 400, settingsPage(ctx, {}, t(lang, 'err_current_password')));
+  }
+  if (next.length < 8) {
+    return sendHtml(res, 400, settingsPage(ctx, {}, t(lang, 'err_password_short')));
+  }
+  if (next !== next2) {
+    return sendHtml(res, 400, settingsPage(ctx, {}, t(lang, 'err_password_mismatch')));
+  }
+  const { salt, hash } = hashPassword(next);
+  await dbRun('UPDATE admins SET password_hash = ?, salt = ? WHERE id = ?', hash, salt, admin.id);
+  return redirect(res, '/admin/settings?ok=saved');
+});
+route('POST', '/admin/data/reset-today', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await dbRun('DELETE FROM tickets WHERE day = ?', todayStr());
+  return redirect(res, '/admin/settings?ok=done');
+});
+route('POST', '/admin/data/clear-all', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await dbExec('DELETE FROM tickets; DELETE FROM appointments;');
+  return redirect(res, '/admin/settings?ok=done');
+});
+
+// ---------- server ----------
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 200 * 1024) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const type = req.headers['content-type'] || '';
+      if (type.includes('application/json')) {
+        try { resolve(raw ? JSON.parse(raw) : {}); } catch { resolve({}); }
+      } else {
+        const out = {};
+        for (const [k, v] of new URLSearchParams(raw)) out[k] = v;
+        resolve(out);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const pathname = decodeURIComponent(url.pathname).replace(/\/+$/, '') || '/';
+    const query = Object.fromEntries(url.searchParams);
+    const cookies = parseCookies(req);
+
+    // language: ?lang= wins and is remembered in a cookie
+    let lang = query.lang === 'en' || query.lang === 'ar' ? query.lang
+      : (cookies.lang === 'en' ? 'en' : 'ar');
+    if (query.lang === 'en' || query.lang === 'ar') {
+      res.setHeader('Set-Cookie', cookieHeader('lang', lang, { httpOnly: false, maxAge: 365 * 24 * 3600 }));
+    }
+
+    const sessionToken = cookies.session || null;
+    const user = await verifySession(sessionToken);
+    const ctx = {
+      lang,
+      user,
+      admin: user && user.role === 'admin' ? user : null,
+      employee: user && user.role === 'employee' ? user : null,
+      sessionToken,
+    };
+
+    let matchedPath = false;
+    for (const r of routes) {
+      const m = r.regex.exec(pathname);
+      if (!m) continue;
+      matchedPath = true;
+      if (r.method !== req.method) continue;
+      const params = {};
+      r.paramNames.forEach((name, i) => { params[name] = decodeURIComponent(m[i + 1]); });
+      const body = req.method === 'POST' ? await readBody(req) : {};
+      await r.handler(req, res, params, query, body, ctx);
+      return;
+    }
+    if (matchedPath) {
+      return sendHtml(res, 405, layout(lang, '405', `<div class="card">${esc(t(lang, 'err_not_found'))}</div>`));
+    }
+    return sendHtml(res, 404, layout(lang, '404', `<div class="card">${esc(t(lang, 'err_not_found'))}</div>`));
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) {
+      sendHtml(res, 500, '<!DOCTYPE html><html lang="ar" dir="rtl"><body style="font-family:sans-serif;text-align:center;padding:40px"><h1>حصل خطأ، جرب تاني</h1></body></html>');
+    } else {
+      res.end();
+    }
+  }
+});
+
+if (require.main === module) {
+  initDb()
+    .then(() => {
+      server.listen(PORT, '0.0.0.0', () => {
+        console.log(`Queue system running on http://0.0.0.0:${PORT} ` +
+          `(database: ${USE_PG ? 'PostgreSQL' : 'SQLite'})`);
+        console.log(`Admin: http://localhost:${PORT}/admin`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to initialize the database:', err);
+      process.exit(1);
+    });
+}
+
+module.exports = { translateSql, pgSslConfig };

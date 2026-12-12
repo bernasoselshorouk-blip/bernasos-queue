@@ -1,0 +1,27 @@
+# Render Blueprint — نشر النظام مجاناً لمدة شهر للتجربة
+# الخطوات بالعربي موجودة في README-AR.md (قسم «التجربة المجانية على Render»)
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: bernasos-queue
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # مفتاح جلسات تسجيل الدخول — Render بيولّده تلقائياً
+      - key: SESSION_SECRET
+        generateValue: true
+      # رابط قاعدة بيانات PostgreSQL المجانية اللي تحت
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bernasos-queue-db
+          property: connectionString
+databases:
+  - name: bernasos-queue-db
+    plan: free
+    databaseName: queue
+    user: queue
