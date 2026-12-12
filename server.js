@@ -10,6 +10,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const PORT = process.env.PORT || 3000;
 const TZ = process.env.APP_TIMEZONE || 'Africa/Cairo';
@@ -714,6 +715,17 @@ const STR = {
     change_my_password: 'تغيير كلمة السر بتاعتي',
     employee_hint: 'الموظف يقدر يستقبل العملاء ويدير الدور في فرعه بس، ومش يقدر يدخل إعدادات النظام.',
     no_employees: 'مفيش موظفين لسه. ضيف أول موظف من تحت.',
+    // QR booking poster
+    qr_booking: 'QR الحجز',
+    qr_all_branches: 'QR كل الفروع',
+    qr_scan: 'امسح الكود واحجز دورك من موبايلك',
+    qr_download_png: 'تنزيل PNG',
+    qr_download_svg: 'تنزيل SVG',
+    qr_print_poster: 'طباعة ملصق',
+    qr_link: 'رابط الحجز',
+    qr_hint_branch: 'اطبع الملصق وحطه عند مدخل الفرع أو الكاونتر. العميل يمسح الكود بموبايله فيفتح صفحة حجز الفرع ده على طول وياخد دوره من غير ما يقف في طابور.',
+    qr_hint_all: 'اطبع الملصق وحطه في مكان واضح. العميل يمسح الكود بموبايله فيختار الفرع ويحجز دوره على طول.',
+    qr_domain_note: 'الكود مربوط برابط الموقع الحالي. لو الدومين اتغير، اطبع ملصق جديد من هنا.',
   },
   en: {
     dir: 'ltr',
@@ -886,6 +898,17 @@ const STR = {
     change_my_password: 'Change my password',
     employee_hint: 'An employee can receive customers and manage the queue at his branch only, and cannot access system settings.',
     no_employees: 'No employees yet. Add the first one below.',
+    // QR booking poster
+    qr_booking: 'Booking QR',
+    qr_all_branches: 'All-branches QR',
+    qr_scan: 'Scan the code and book your turn from your phone',
+    qr_download_png: 'Download PNG',
+    qr_download_svg: 'Download SVG',
+    qr_print_poster: 'Print poster',
+    qr_link: 'Booking link',
+    qr_hint_branch: 'Print the poster and put it at the branch entrance or counter. The customer scans the code with their phone and this branch\'s booking page opens right away, so they take their turn without standing in line.',
+    qr_hint_all: 'Print the poster and put it somewhere visible. The customer scans the code with their phone, picks a branch, and books their turn right away.',
+    qr_domain_note: 'The code points to the current site address. If the domain changes, print a new poster from here.',
   },
 };
 function t(lang, key) {
@@ -1002,6 +1025,17 @@ function isHttps(req) {
   return req.headers['x-forwarded-proto'] === 'https' || (req.socket && req.socket.encrypted);
 }
 
+// Absolute URL for links that leave the site (e.g. printed QR codes).
+// Respects the proxy headers Render sets (X-Forwarded-Proto / -Host).
+function absoluteUrl(req, path) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
+    || (req.socket && req.socket.encrypted) ? 'https' : 'http';
+  let host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost')
+    .split(',')[0].trim();
+  if (!/^[a-zA-Z0-9.\-:]+$/.test(host) && !/^\[[0-9a-fA-F:]+\](:\d+)?$/.test(host)) host = 'localhost';
+  return `${proto}://${host}${path}`;
+}
+
 // ---------- responses ----------
 function sendHtml(res, status, html, extraHeaders = {}) {
   res.writeHead(status, {
@@ -1026,6 +1060,373 @@ function redirect(res, location, cookies) {
   if (cookies && cookies.length) headers['Set-Cookie'] = cookies;
   res.writeHead(302, headers);
   res.end();
+}
+
+// ---------- QR code (booking poster) ----------
+// Compact QR Code encoder: byte mode, error-correction level M, versions 1-10.
+// Implemented from the QR Code specification (ISO/IEC 18004); no dependencies,
+// so the zero-install SQLite path is preserved. Verified by decoding the
+// generated codes back with an independent decoder (zxing-cpp).
+// [totalCodewords, ecCodewordsPerBlock, group1Blocks, group1DataCw, group2Blocks, group2DataCw]
+const QR_TABLE_M = [
+  null,
+  [26, 10, 1, 16, 0, 0],    // V1
+  [44, 16, 1, 28, 0, 0],    // V2
+  [70, 26, 1, 44, 0, 0],    // V3
+  [100, 18, 2, 32, 0, 0],   // V4
+  [134, 24, 2, 43, 0, 0],   // V5
+  [172, 16, 4, 27, 0, 0],   // V6
+  [196, 18, 4, 31, 0, 0],   // V7
+  [242, 22, 2, 38, 2, 39],  // V8
+  [292, 22, 3, 36, 2, 37],  // V9
+  [346, 26, 4, 43, 1, 44],  // V10
+];
+const QR_ALIGN = [null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+  [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
+const QR_REMAINDER_BITS = [0, 0, 7, 7, 7, 7, 7, 0, 0, 0, 0];
+
+// GF(256) tables, primitive polynomial x^8+x^4+x^3+x^2+1 (0x11D)
+const GF_EXP = new Array(512);
+const GF_LOG = new Array(256);
+{
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    GF_EXP[i] = x;
+    GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+}
+function gfMul(a, b) {
+  return a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
+}
+
+// Reed-Solomon error-correction codewords for one block
+function rsEc(data, ecLen) {
+  // generator polynomial: product of (x - a^i) for i in 0..ecLen-1
+  let gen = [1];
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Array(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j++) {
+      next[j] ^= gfMul(gen[j], GF_EXP[i]);
+      next[j + 1] ^= gen[j];
+    }
+    gen = next;
+  }
+  // gen is in ascending powers; divide data * x^ecLen by gen
+  const res = new Array(ecLen).fill(0);
+  for (const byte of data) {
+    const factor = byte ^ res[ecLen - 1];
+    for (let i = ecLen - 1; i > 0; i--) {
+      res[i] = res[i - 1] ^ gfMul(gen[i], factor);
+    }
+    res[0] = gfMul(gen[0], factor);
+  }
+  return res.reverse();
+}
+
+function qrDataCodewords(bytes, version) {
+  const [, ecPerBlock, g1n, g1len, g2n, g2len] = QR_TABLE_M[version];
+  const dataCwTotal = g1n * g1len + g2n * g2len;
+  const bits = [];
+  const push = (val, len) => {
+    for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+  };
+  push(0b0100, 4); // byte mode
+  push(bytes.length, version >= 10 ? 16 : 8);
+  for (const b of bytes) push(b, 8);
+  const capacityBits = dataCwTotal * 8;
+  push(0, Math.min(4, capacityBits - bits.length)); // terminator
+  while (bits.length % 8) bits.push(0);
+  const pads = [0xec, 0x11];
+  for (let i = 0; bits.length < capacityBits; i++) push(pads[i % 2], 8);
+  const codewords = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let cw = 0;
+    for (let j = 0; j < 8; j++) cw = (cw << 1) | bits[i + j];
+    codewords.push(cw);
+  }
+  return codewords;
+}
+
+function qrFinalBits(bytes, version) {
+  const [, ecPerBlock, g1n, g1len, g2n, g2len] = QR_TABLE_M[version];
+  const data = qrDataCodewords(bytes, version);
+  const blocks = [];
+  let offset = 0;
+  for (const [count, len] of [[g1n, g1len], [g2n, g2len]]) {
+    for (let i = 0; i < count; i++) {
+      const blockData = data.slice(offset, offset + len);
+      offset += len;
+      blocks.push({ data: blockData, ec: rsEc(blockData, ecPerBlock) });
+    }
+  }
+  const out = [];
+  const maxData = Math.max(g1len, g2len);
+  for (let i = 0; i < maxData; i++) {
+    for (const b of blocks) if (i < b.data.length) out.push(b.data[i]);
+  }
+  for (let i = 0; i < ecPerBlock; i++) {
+    for (const b of blocks) out.push(b.ec[i]);
+  }
+  const bits = [];
+  for (const cw of out) for (let i = 7; i >= 0; i--) bits.push((cw >>> i) & 1);
+  for (let i = 0; i < QR_REMAINDER_BITS[version]; i++) bits.push(0);
+  return bits;
+}
+
+function qrBaseMatrix(version) {
+  const size = 17 + 4 * version;
+  const m = Array.from({ length: size }, () => new Array(size).fill(-1));
+  const set = (x, y, v) => { if (x >= 0 && x < size && y >= 0 && y < size) m[y][x] = v; };
+
+  // finder patterns + separators
+  const finder = (cx, cy) => {
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const d = Math.max(Math.abs(dx), Math.abs(dy));
+        set(cx + dx, cy + dy, d === 3 || d <= 1 ? 1 : 0);
+      }
+    }
+  };
+  finder(3, 3);
+  finder(size - 4, 3);
+  finder(3, size - 4);
+
+  // timing patterns
+  for (let i = 8; i < size - 8; i++) {
+    const v = i % 2 === 0 ? 1 : 0;
+    if (m[6][i] === -1) m[6][i] = v;
+    if (m[i][6] === -1) m[i][6] = v;
+  }
+
+  // alignment patterns (skip the three that would overlap finder patterns)
+  const centers = QR_ALIGN[version];
+  centers.forEach((cy, j) => {
+    centers.forEach((cx, i) => {
+      const last = centers.length - 1;
+      if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) return;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const d = Math.max(Math.abs(dx), Math.abs(dy));
+          m[cy + dy][cx + dx] = d === 2 || d === 0 ? 1 : 0;
+        }
+      }
+    });
+  });
+
+  // reserve format information areas (filled after mask choice); dark module
+  for (let i = 0; i < 9; i++) {
+    if (m[8][i] === -1) m[8][i] = 0;
+    if (m[i][8] === -1) m[i][8] = 0;
+  }
+  for (let i = 0; i < 8; i++) {
+    if (m[8][size - 1 - i] === -1) m[8][size - 1 - i] = 0;
+    if (m[size - 1 - i][8] === -1) m[size - 1 - i][8] = 0;
+  }
+  m[size - 8][8] = 1; // dark module
+
+  // version information (versions >= 7)
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ (((rem >>> 11) & 1) * 0x1f25);
+    const bits = (version << 12) | (rem & 0xfff);
+    for (let i = 0; i < 18; i++) {
+      const v = (bits >>> i) & 1;
+      m[Math.floor(i / 3)][size - 11 + (i % 3)] = v;
+      m[size - 11 + (i % 3)][Math.floor(i / 3)] = v;
+    }
+  }
+  return m;
+}
+
+function qrPlaceData(m, bits) {
+  const size = m.length;
+  let i = 0;
+  let upward = true;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5; // skip timing column
+    for (let vert = 0; vert < size; vert++) {
+      const y = upward ? size - 1 - vert : vert;
+      for (const x of [right, right - 1]) {
+        if (m[y][x] === -1) {
+          m[y][x] = i < bits.length ? bits[i++] : 0;
+        }
+      }
+    }
+    upward = !upward;
+  }
+}
+
+const QR_MASKS = [
+  (x, y) => (x + y) % 2 === 0,
+  (x, y) => y % 2 === 0,
+  (x) => x % 3 === 0,
+  (x, y) => (x + y) % 3 === 0,
+  (x, y) => (Math.floor(y / 2) + Math.floor(x / 3)) % 2 === 0,
+  (x, y) => ((x * y) % 2) + ((x * y) % 3) === 0,
+  (x, y) => (((x * y) % 2) + ((x * y) % 3)) % 2 === 0,
+  (x, y) => (((x + y) % 2) + ((x * y) % 3)) % 2 === 0,
+];
+
+function qrApplyMask(base, dataMask, maskIdx) {
+  const size = base.length;
+  const m = base.map((row) => row.slice());
+  const fn = QR_MASKS[maskIdx];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (dataMask[y][x] && fn(x, y)) m[y][x] ^= 1;
+    }
+  }
+  // format information: EC level M = 00
+  const data = (0b00 << 3) | maskIdx;
+  let rem = data;
+  for (let i = 0; i < 10; i++) rem = (rem << 1) ^ (((rem >>> 9) & 1) * 0x537);
+  const bits = ((data << 10) | (rem & 0x3ff)) ^ 0x5412;
+  const get = (i) => (bits >>> i) & 1;
+  // first copy (around top-left finder)
+  for (let i = 0; i <= 5; i++) m[i][8] = get(i);
+  m[7][8] = get(6);
+  m[8][8] = get(7);
+  m[8][7] = get(8);
+  for (let i = 9; i < 15; i++) m[8][14 - i] = get(i);
+  // second copy (split along other finders)
+  for (let i = 0; i < 8; i++) m[8][size - 1 - i] = get(i);
+  for (let i = 8; i < 15; i++) m[size - 15 + i][8] = get(i);
+  m[size - 8][8] = 1; // dark module
+  return m;
+}
+
+function qrPenalty(m) {
+  const size = m.length;
+  let score = 0;
+  const lines = [];
+  for (let y = 0; y < size; y++) lines.push(m[y]);
+  for (let x = 0; x < size; x++) lines.push(m.map((row) => row[x]));
+
+  for (const line of lines) {
+    // rule 1: runs of >= 5
+    let runColor = line[0];
+    let runLen = 1;
+    for (let i = 1; i <= size; i++) {
+      if (i < size && line[i] === runColor) { runLen++; continue; }
+      if (runLen >= 5) score += 3 + (runLen - 5);
+      runColor = line[i];
+      runLen = 1;
+    }
+    // rule 3: finder-like pattern with 4-module light zone on either side
+    const s = line.join('');
+    for (let i = 0; i + 11 <= size; i++) {
+      const w = s.slice(i, i + 11);
+      if (w === '00001011101' || w === '10111010000') score += 40;
+    }
+  }
+  // rule 2: 2x2 blocks
+  for (let y = 0; y < size - 1; y++) {
+    for (let x = 0; x < size - 1; x++) {
+      const v = m[y][x];
+      if (m[y][x + 1] === v && m[y + 1][x] === v && m[y + 1][x + 1] === v) score += 3;
+    }
+  }
+  // rule 4: dark module proportion
+  let dark = 0;
+  for (const row of m) for (const v of row) dark += v;
+  const percent = (dark * 100) / (size * size);
+  score += Math.floor(Math.abs(percent - 50) / 5) * 10;
+  return score;
+}
+
+function qrMatrix(text) {
+  const bytes = Buffer.from(String(text), 'utf8');
+  let version = 0;
+  for (let v = 1; v <= 10; v++) {
+    const [, , g1n, g1len, g2n, g2len] = QR_TABLE_M[v];
+    const dataCw = g1n * g1len + g2n * g2len;
+    const headerBits = 4 + (v >= 10 ? 16 : 8);
+    if (headerBits + bytes.length * 8 <= dataCw * 8) { version = v; break; }
+  }
+  if (!version) throw new Error('QR content too long');
+  const base = qrBaseMatrix(version);
+  const size = base.length;
+  const dataMask = base.map((row) => row.map((v) => v === -1));
+  qrPlaceData(base, qrFinalBits(bytes, version));
+  let best = null;
+  let bestScore = Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    const candidate = qrApplyMask(base, dataMask, mask);
+    const score = qrPenalty(candidate);
+    if (score < bestScore) { bestScore = score; best = candidate; }
+  }
+  return { version, size, modules: best };
+}
+
+
+// Inline SVG rendering (includes the 4-module quiet zone scanners need)
+function qrSvg(text) {
+  const { size, modules } = qrMatrix(text);
+  const total = size + 8;
+  let d = '';
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (modules[y][x]) d += `M${x + 4} ${y + 4}h1v1h-1z`;
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" ` +
+    `width="1024" height="1024" shape-rendering="crispEdges" role="img" aria-label="QR">` +
+    `<rect width="${total}" height="${total}" fill="#ffffff"/>` +
+    `<path d="${d}" fill="#111827"/></svg>`;
+}
+
+// PNG rendering with built-in zlib only (grayscale, quiet zone included)
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([len, body, crc]);
+}
+function qrPng(text, scale = 16) {
+  const { size, modules } = qrMatrix(text);
+  const total = size + 8;
+  const px = total * scale;
+  const raw = Buffer.alloc(px * (px + 1));
+  for (let y = 0; y < px; y++) {
+    const rowStart = y * (px + 1);
+    raw[rowStart] = 0; // filter: none
+    const my = Math.floor(y / scale) - 4;
+    for (let x = 0; x < px; x++) {
+      const mx = Math.floor(x / scale) - 4;
+      const dark = mx >= 0 && mx < size && my >= 0 && my < size && modules[my][mx];
+      raw[rowStart + 1 + x] = dark ? 0x11 : 0xff;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(px, 0);
+  ihdr.writeUInt32BE(px, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // color type: grayscale
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
 }
 
 // ---------- design ----------
@@ -1143,6 +1544,29 @@ table.data td{padding:10px 6px;border-bottom:1px solid var(--border);vertical-al
   font-variant-numeric:tabular-nums;text-shadow:0 6px 40px rgba(163,230,53,.35)}
 .display-next{font-size:clamp(18px,3vw,30px);color:#ecfccb;margin-top:10px}
 .display-next b{background:rgba(255,255,255,.12);border-radius:12px;padding:2px 16px;margin:0 4px}
+.qr-actions{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+.qr-actions .btn{width:auto;margin-top:0}
+.poster{background:#fff;border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:36px 24px;margin:14px auto;max-width:560px;text-align:center}
+.poster .p-brand{font-size:34px;font-weight:800;color:var(--green);line-height:1.25}
+.poster .p-tagline{color:var(--muted);font-size:16px;margin-top:2px}
+.poster .p-branch{font-size:24px;font-weight:800;margin-top:16px}
+.poster .p-scan{font-size:20px;font-weight:700;color:var(--green2);margin:10px 0 18px}
+.poster .p-qr svg{width:min(340px,78vw);height:auto;display:block;margin:0 auto}
+.poster .p-url{direction:ltr;font-weight:700;font-size:16px;color:var(--green);
+  margin-top:16px;word-break:break-all}
+@media print{
+  @page{size:A4 portrait;margin:12mm}
+  body{background:#fff}
+  .wrap,.wrap-wide{max-width:none;padding:0}
+  header.top,footer.foot,nav.admin-nav,h1,.sub,.no-print{display:none!important}
+  .poster{border:none;box-shadow:none;margin:0;max-width:none;padding:24mm 10mm}
+  .poster .p-brand{font-size:44px}
+  .poster .p-branch{font-size:32px}
+  .poster .p-scan{font-size:26px}
+  .poster .p-qr svg{width:150mm;max-width:90%}
+  .poster .p-url{font-size:20px}
+}
 `;
 
 const LOGO_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -1843,6 +2267,13 @@ async function dashboardPage(ctx, query) {
 <th>${esc(t(lang, 'appts_today'))}</th><th></th></tr>
 ${rows}
 </table>
+</div>
+<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'qr_all_branches'))}</h3>
+<p class="sub" style="margin-bottom:0">${esc(t(lang, 'qr_hint_all'))}</p>
+<div class="qr-actions">
+  <a class="btn btn-lime" href="/admin/qr">${esc(t(lang, 'qr_all_branches'))}</a>
+</div>
 </div>`;
   return adminLayout(lang, t(lang, 'overview'), 'overview', body, ctx);
 }
@@ -1855,6 +2286,7 @@ async function branchesAdminPage(ctx, query) {
     <td>${statusBadge(lang, b.is_open)}</td>
     <td>${b.sort_order}</td>
     <td><div class="row-flex">
+      <a class="btn btn-small btn-lime" href="/admin/branches/${b.id}/qr">${esc(t(lang, 'qr_booking'))}</a>
       <a class="btn btn-small btn-secondary" href="/admin/branches/${b.id}/edit">${esc(t(lang, 'edit'))}</a>
       <form class="inline-form" method="post" action="/admin/branches/${b.id}/toggle">
         ${csrfField(ctx)}
@@ -1936,6 +2368,32 @@ async function branchEditPage(ctx, branch, query) {
 </div>
 <p><a href="/admin/branches">← ${esc(t(lang, 'branches'))}</a></p>`;
   return adminLayout(lang, t(lang, 'edit_branch'), 'branches', body, ctx);
+}
+
+// ---------- QR booking poster (admin) ----------
+// heading: branch name, or the all-branches label. url: absolute booking URL.
+// downloadBase: route prefix serving .png / .svg downloads of the same code.
+function qrPage(ctx, { heading, url, downloadBase, hint, backHref, backLabel, activeNav }) {
+  const { lang } = ctx;
+  const body = `<div class="no-print">
+<p class="sub">${esc(hint)}</p>
+<div class="qr-actions">
+  <button class="btn btn-lime" type="button" onclick="window.print()">${esc(t(lang, 'qr_print_poster'))}</button>
+  <a class="btn btn-secondary" href="${downloadBase}.png">${esc(t(lang, 'qr_download_png'))}</a>
+  <a class="btn btn-secondary" href="${downloadBase}.svg">${esc(t(lang, 'qr_download_svg'))}</a>
+</div>
+<p class="hint">${esc(t(lang, 'qr_domain_note'))}</p>
+</div>
+<div class="poster">
+  <div class="p-brand">${esc(brandName(lang))}</div>
+  ${tagline(lang) ? `<div class="p-tagline">${esc(tagline(lang))}</div>` : ''}
+  <div class="p-branch">${esc(heading)}</div>
+  <div class="p-scan">${esc(t(lang, 'qr_scan'))}</div>
+  <div class="p-qr">${qrSvg(url)}</div>
+  <div class="p-url">${esc(url)}</div>
+</div>
+<p class="no-print"><a href="${backHref}">← ${esc(backLabel)}</a></p>`;
+  return adminLayout(lang, heading, activeNav, body, ctx);
 }
 
 async function servicesAdminPage(ctx, query) {
@@ -2481,6 +2939,72 @@ route('GET', '/admin/branches/:id/edit', async (req, res, p, q, b, ctx) => {
   const branch = await getBranch(Number(p.id));
   if (!branch) return redirect(res, '/admin/branches');
   return sendHtml(res, 200, await branchEditPage(ctx, branch, q));
+});
+
+// QR booking poster + downloads (admin). The code encodes the absolute
+// customer booking URL built from the current host, so a printed poster
+// works as long as the domain stays the same.
+function sendQrDownload(res, format, url, filename) {
+  if (format === 'png') {
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Content-Disposition': `attachment; filename="${filename}.png"`,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return res.end(qrPng(url));
+  }
+  res.writeHead(200, {
+    'Content-Type': 'image/svg+xml; charset=utf-8',
+    'Content-Disposition': `attachment; filename="${filename}.svg"`,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  return res.end(qrSvg(url));
+}
+route('GET', '/admin/branches/:id/qr', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return redirect(res, '/admin/branches');
+  return sendHtml(res, 200, qrPage(ctx, {
+    heading: `${t(ctx.lang, 'branch')}: ${localName(branch, ctx.lang)}`,
+    url: absoluteUrl(req, `/branch/${branch.id}`),
+    downloadBase: `/admin/branches/${branch.id}/qr`,
+    hint: t(ctx.lang, 'qr_hint_branch'),
+    backHref: '/admin/branches',
+    backLabel: t(ctx.lang, 'branches'),
+    activeNav: 'branches',
+  }));
+});
+route('GET', '/admin/branches/:id/qr.png', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return redirect(res, '/admin/branches');
+  return sendQrDownload(res, 'png', absoluteUrl(req, `/branch/${branch.id}`), `qr-branch-${branch.id}`);
+});
+route('GET', '/admin/branches/:id/qr.svg', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  const branch = await getBranch(Number(p.id));
+  if (!branch) return redirect(res, '/admin/branches');
+  return sendQrDownload(res, 'svg', absoluteUrl(req, `/branch/${branch.id}`), `qr-branch-${branch.id}`);
+});
+route('GET', '/admin/qr', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendHtml(res, 200, qrPage(ctx, {
+    heading: t(ctx.lang, 'qr_all_branches'),
+    url: absoluteUrl(req, '/'),
+    downloadBase: '/admin/qr',
+    hint: t(ctx.lang, 'qr_hint_all'),
+    backHref: '/admin',
+    backLabel: t(ctx.lang, 'overview'),
+    activeNav: 'overview',
+  }));
+});
+route('GET', '/admin/qr.png', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendQrDownload(res, 'png', absoluteUrl(req, '/'), 'qr-all-branches');
+});
+route('GET', '/admin/qr.svg', async (req, res, p, q, b, ctx) => {
+  if (!await requireAdmin(req, res, ctx)) return;
+  return sendQrDownload(res, 'svg', absoluteUrl(req, '/'), 'qr-all-branches');
 });
 route('POST', '/admin/branches/:id', async (req, res, p, q, b, ctx) => {
   if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
