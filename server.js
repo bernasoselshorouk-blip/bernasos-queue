@@ -268,7 +268,8 @@ CREATE TABLE IF NOT EXISTS tickets (
   created_at TEXT NOT NULL,
   called_at TEXT,
   finished_at TEXT,
-  served_by TEXT
+  served_by TEXT,
+  served_by_employee_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_branch_day ON tickets(branch_id, day, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_mobile ON tickets(mobile, branch_id, day, status);
@@ -362,7 +363,8 @@ CREATE TABLE IF NOT EXISTS tickets (
   created_at TEXT NOT NULL,
   called_at TEXT,
   finished_at TEXT,
-  served_by TEXT
+  served_by TEXT,
+  served_by_employee_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_branch_day ON tickets(branch_id, day, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_mobile ON tickets(mobile, branch_id, day, status);
@@ -467,14 +469,25 @@ async function initDb() {
     if (lastErr) throw lastErr;
     await dbExec(PG_SCHEMA);
     await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS served_by TEXT');
+    await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS served_by_employee_id INTEGER');
   } else {
     await dbExec(SQLITE_SCHEMA);
-    // migration for databases created before employee accounts existed
+    // migrations for databases created before employee accounts / per-employee slots
     const cols = (await dbAll('PRAGMA table_info(tickets)')).map((c) => c.name);
     if (!cols.includes('served_by')) {
       await dbExec('ALTER TABLE tickets ADD COLUMN served_by TEXT');
     }
+    if (!cols.includes('served_by_employee_id')) {
+      await dbExec('ALTER TABLE tickets ADD COLUMN served_by_employee_id INTEGER');
+    }
   }
+  await dbExec('CREATE INDEX IF NOT EXISTS idx_tickets_serving_employee ON tickets(day, status, served_by_employee_id)');
+  // Backfill legacy serving/finished tickets only when the recorded name
+  // matches exactly one employee; ambiguous names stay unassigned.
+  await dbExec(`UPDATE tickets SET served_by_employee_id = (
+      SELECT MIN(e.id) FROM employees e WHERE e.name = tickets.served_by)
+    WHERE served_by_employee_id IS NULL AND served_by IS NOT NULL
+      AND (SELECT COUNT(*) FROM employees e WHERE e.name = tickets.served_by) = 1`);
   await seedIfEmpty();
   await loadSettings();
 }
@@ -708,6 +721,20 @@ const STR = {
     err_employee_not_found: 'الموظف مش موجود.',
     served_by: 'بيستقبله',
     served_by_short: 'استقبله',
+    my_current_customer: 'العميل الحالي عندك',
+    colleagues_serving: 'زملائك بيخدموا دلوقتي',
+    staff_slots: 'الموظفين وعميل كل واحد',
+    management: 'الإدارة',
+    employee: 'الموظف',
+    current_ticket: 'العميل الحالي',
+    no_current_customer: 'مفيش عميل حالي',
+    finish_current_first: 'خلّص العميل الحالي الأول (تمت الخدمة أو لم يحضر) وبعدين نادي على اللي بعده.',
+    err_already_serving: 'عندك عميل حالي أصلاً. خلّصه الأول وبعدين نادي على اللي بعده.',
+    err_not_your_ticket: 'التذكرة دي مش بتاعتك، دي مع زميل تاني.',
+    serving_you: 'بيستقبلك',
+    counter: 'شباك',
+    counter_available: 'متاح',
+    counter_busy: 'مشغول',
     forbidden: 'الصفحة دي مش متاحة لحسابك.',
     go_staff_panel: 'روح للوحة الموظفين',
     no_branch_assigned: 'مش متعيّن لك فرع لسه. كلم المدير يعيّن لك فرع عشان تقدر تستقبل العملاء.',
@@ -891,6 +918,20 @@ const STR = {
     err_employee_not_found: 'Employee not found.',
     served_by: 'Served by',
     served_by_short: 'Served by',
+    my_current_customer: 'Your current customer',
+    colleagues_serving: 'Your colleagues are serving now',
+    staff_slots: 'Employees and their current customers',
+    management: 'Management',
+    employee: 'Employee',
+    current_ticket: 'Current customer',
+    no_current_customer: 'No current customer',
+    finish_current_first: 'Finish your current customer first (Done or No-show), then call the next one.',
+    err_already_serving: 'You already have a current customer. Finish them first, then call the next one.',
+    err_not_your_ticket: 'This ticket is not yours; a colleague is serving it.',
+    serving_you: 'You are being served by',
+    counter: 'Counter',
+    counter_available: 'Available',
+    counter_busy: 'Busy',
     forbidden: 'This page is not available for your account.',
     go_staff_panel: 'Go to the staff panel',
     no_branch_assigned: 'No branch is assigned to you yet. Ask the admin to assign you a branch so you can receive customers.',
@@ -1544,6 +1585,31 @@ table.data td{padding:10px 6px;border-bottom:1px solid var(--border);vertical-al
   font-variant-numeric:tabular-nums;text-shadow:0 6px 40px rgba(163,230,53,.35)}
 .display-next{font-size:clamp(18px,3vw,30px);color:#ecfccb;margin-top:10px}
 .display-next b{background:rgba(255,255,255,.12);border-radius:12px;padding:2px 16px;margin:0 4px}
+.display-serving{display:flex;flex-wrap:wrap;gap:18px;justify-content:center;margin:18px 0 6px;max-width:1100px}
+.display-slot{background:rgba(255,255,255,.10);border:1.5px solid rgba(217,249,157,.45);
+  border-radius:22px;padding:18px 30px;min-width:min(300px,86vw)}
+.display-slot .n{font-size:clamp(72px,15vw,150px);font-weight:800;line-height:1.05;color:#fff;
+  font-variant-numeric:tabular-nums;text-shadow:0 6px 40px rgba(163,230,53,.35)}
+.display-slot .who{font-size:clamp(20px,3.4vw,34px);font-weight:800;color:#d9f99d}
+.display-slot .svc{font-size:clamp(15px,2.2vw,22px);color:#bbf7d0}
+.display-counters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,88vw),1fr));
+  gap:20px;width:min(1240px,96vw);margin:20px 0 8px}
+.display-counter{background:rgba(255,255,255,.10);border:2px solid rgba(217,249,157,.55);
+  border-radius:24px;padding:22px 18px 26px}
+.display-counter.idle{background:rgba(255,255,255,.04);border-color:rgba(255,255,255,.18)}
+.display-counter .c-name{font-size:clamp(24px,4vw,42px);font-weight:800;color:#d9f99d;line-height:1.3}
+.display-counter.idle .c-name{color:#bbf7d0}
+.display-counter .c-num{font-size:clamp(96px,17vw,210px);font-weight:800;line-height:1.05;color:#fff;
+  font-variant-numeric:tabular-nums;text-shadow:0 6px 40px rgba(163,230,53,.35)}
+.display-counter .c-available{font-size:clamp(44px,8vw,84px);font-weight:800;line-height:1.35;color:#a3e635}
+.display-counter .c-svc{font-size:clamp(16px,2.4vw,24px);color:#bbf7d0;min-height:1.4em}
+.serving-list{display:grid;gap:10px;margin-top:10px}
+.serving-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#f7fee7;
+  border:1px solid #d9f99d;border-radius:14px;padding:12px 14px}
+.serving-row .n{font-size:28px;font-weight:800;color:var(--green);min-width:52px;text-align:center}
+.serving-row .who{font-weight:800}
+.serving-row .meta{color:var(--muted);font-size:14px}
+.serving-row .actions{margin-inline-start:auto}
 .qr-actions{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
 .qr-actions .btn{width:auto;margin-top:0}
 .poster{background:#fff;border:1px solid var(--border);border-radius:var(--radius);
@@ -1660,6 +1726,8 @@ function alertHtml(kind, msg) {
 function flashFromQuery(lang, query) {
   if (query.ok === 'saved') return alertHtml('ok', t(lang, 'saved_ok'));
   if (query.ok === 'done') return alertHtml('ok', t(lang, 'done_ok'));
+  if (query.err === 'busy') return alertHtml('warn', t(lang, 'err_already_serving'));
+  if (query.err === 'notyours') return alertHtml('error', t(lang, 'err_not_your_ticket'));
   return '';
 }
 
@@ -1685,8 +1753,50 @@ async function getHours(branchId) {
 async function waitingCount(branchId, day = todayStr()) {
   return (await dbGet("SELECT COUNT(*) AS c FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting'", branchId, day)).c;
 }
+async function servingTickets(branchId, day = todayStr()) {
+  return await dbAll("SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'serving' ORDER BY number", branchId, day);
+}
 async function servingTicket(branchId, day = todayStr()) {
-  return await dbGet("SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'serving' ORDER BY number DESC LIMIT 1", branchId, day);
+  const rows = await servingTickets(branchId, day);
+  return rows[0] || null;
+}
+// Who is calling: an employee (own slot) or the admin (management slot,
+// served_by_employee_id NULL + served_by 'الإدارة').
+function callerIdentity(ctx) {
+  if (ctx.user && ctx.user.role === 'employee') {
+    return { employeeId: ctx.user.id, name: ctx.user.name };
+  }
+  return { employeeId: null, name: 'الإدارة' };
+}
+function isMyTicket(ctx, ticket) {
+  if (!ticket) return false;
+  if (ctx.user && ctx.user.role === 'employee') {
+    return ticket.served_by_employee_id != null &&
+      Number(ticket.served_by_employee_id) === Number(ctx.user.id);
+  }
+  return ticket.served_by_employee_id == null;
+}
+async function myServingTicket(ctx, day = todayStr()) {
+  // One current customer per person, across branches.
+  if (ctx.user && ctx.user.role === 'employee') {
+    return await dbGet(
+      "SELECT * FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id = ? ORDER BY number LIMIT 1",
+      day, ctx.user.id);
+  }
+  return await dbGet(
+    "SELECT * FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id IS NULL ORDER BY number LIMIT 1",
+    day);
+}
+function servedByLabel(lang, ticket) {
+  if (!ticket || !ticket.served_by) return '';
+  return ticket.served_by === 'الإدارة' ? t(lang, 'management') : ticket.served_by;
+}
+async function returnEmployeeTicketToWaiting(employeeId) {
+  // Disabled/deleted employee: his current customer goes back to the
+  // waiting queue (ordered by number, so effectively at the front).
+  await dbRun(`UPDATE tickets SET status = 'waiting', called_at = NULL,
+       served_by = NULL, served_by_employee_id = NULL, finished_at = NULL
+     WHERE status = 'serving' AND served_by_employee_id = ?`, employeeId);
 }
 async function ticketAhead(ticket) {
   if (ticket.status !== 'waiting') return 0;
@@ -1755,10 +1865,10 @@ async function homePage(ctx) {
   const branches = await getBranches();
   const cards = (await Promise.all(branches.map(async (b) => {
     const waiting = b.is_open ? await waitingCount(b.id) : 0;
-    const serving = b.is_open ? await servingTicket(b.id) : null;
+    const serving = b.is_open ? await servingTickets(b.id) : [];
     const meta = b.is_open
       ? `${esc(t(lang, 'waiting_count'))}: ${waiting}` +
-        (serving ? ` · ${esc(t(lang, 'now_serving'))}: ${serving.number}` : '')
+        (serving.length ? ` · ${esc(t(lang, 'now_serving'))}: ${serving.map((x) => x.number).join(lang === 'en' ? ', ' : '، ')}` : '')
       : '';
     return `<a class="card branch-card" href="/branch/${b.id}">
       <span>
@@ -1791,7 +1901,7 @@ async function branchPage(ctx, branch, opts = {}) {
       <td>${esc(STR[lang].weekdays[wd])}${isToday ? `<span class="today-tag">${esc(t(lang, 'today'))}</span>` : ''}</td>
       <td style="text-align:end">${val}</td></tr>`;
   }).join('');
-  const serving = await servingTicket(branch.id);
+  const serving = await servingTickets(branch.id);
   const waiting = await waitingCount(branch.id);
   const form = branch.is_open
     ? `<form method="post" action="/branch/${branch.id}/book">
@@ -1809,7 +1919,7 @@ async function branchPage(ctx, branch, opts = {}) {
 <h1>${esc(localName(branch, lang))}</h1>
 <p>${statusBadge(lang, branch.is_open)}</p>
 <div class="stats">
-  <div class="stat"><div class="num">${serving ? serving.number : '—'}</div><div class="lbl">${esc(t(lang, 'now_serving'))}</div></div>
+  <div class="stat"><div class="num">${serving.length ? serving.map((x) => x.number).join(lang === 'en' ? ', ' : '، ') : '—'}</div><div class="lbl">${esc(t(lang, 'now_serving'))}</div></div>
   <div class="stat"><div class="num">${waiting}</div><div class="lbl">${esc(t(lang, 'waiting_count'))}</div></div>
 </div>
 ${alertHtml('error', opts.error)}
@@ -1855,7 +1965,7 @@ async function ticketPage(ctx, ticket, query) {
   const { lang } = ctx;
   const branch = await getBranch(ticket.branch_id);
   const ahead = await ticketAhead(ticket);
-  const serving = await servingTicket(ticket.branch_id, ticket.day);
+  const serving = await servingTickets(ticket.branch_id, ticket.day);
   const serviceName = lang === 'en' ? (ticket.service_name_en || ticket.service_name_ar) : ticket.service_name_ar;
   const active = ticket.status === 'waiting' || ticket.status === 'serving';
   const body = `<p style="margin:14px 0 0"><a href="/branch/${branch.id}">← ${esc(t(lang, 'back_branch'))}</a></p>
@@ -1864,11 +1974,12 @@ ${query.dup ? alertHtml('warn', t(lang, 'duplicate_note')) : ''}
   <div class="lbl">${esc(t(lang, 'your_number'))}</div>
   <div class="big" id="ticketNumber">${ticket.number}</div>
   <div class="state" id="ticketState">${esc(ticketStateText(lang, ticket, ahead))}</div>
+  <div class="hint" id="servedByLine" style="font-size:16px;font-weight:800;color:var(--green)">${ticket.status === 'serving' && ticket.served_by ? `${esc(t(lang, 'serving_you'))}: ${esc(servedByLabel(lang, ticket))}` : ''}</div>
 </div>
 <div class="stats">
   <div class="stat"><div class="num" id="aheadNum">${ticket.status === 'waiting' ? ahead : '—'}</div>
     <div class="lbl">${esc(t(lang, 'people_ahead'))}</div></div>
-  <div class="stat"><div class="num" id="servingNum">${serving ? serving.number : '—'}</div>
+  <div class="stat"><div class="num" id="servingNum">${serving.length ? serving.map((x) => x.number).join(lang === 'en' ? ', ' : '، ') : '—'}</div>
     <div class="lbl">${esc(t(lang, 'now_serving'))}</div></div>
 </div>
 <div class="card">
@@ -1890,6 +2001,7 @@ ${ticket.status === 'waiting' ? `
     waiting: t(lang, 'state_waiting'), nobody: t(lang, 'nobody_ahead'),
     serving: t(lang, 'state_serving'), done: t(lang, 'state_done'),
     noshow: t(lang, 'state_noshow'), cancelled: t(lang, 'state_cancelled'),
+    servingYou: t(lang, 'serving_you'), sep: lang === 'en' ? ', ' : '، ',
   })};
   function beep(){
     try{
@@ -1906,7 +2018,11 @@ ${ticket.status === 'waiting' ? `
     fetch('/api/ticket/' + token).then(function(r){ return r.json(); }).then(function(d){
       if(!d || !d.status) return;
       document.getElementById('aheadNum').textContent = d.status === 'waiting' ? d.ahead : '—';
-      document.getElementById('servingNum').textContent = d.nowServing != null ? d.nowServing : '—';
+      var nums = d.nowServingNumbers && d.nowServingNumbers.length ? d.nowServingNumbers
+        : (d.nowServing != null ? [d.nowServing] : []);
+      document.getElementById('servingNum').textContent = nums.length ? nums.join(strings.sep) : '—';
+      document.getElementById('servedByLine').textContent =
+        (d.status === 'serving' && d.servedBy) ? strings.servingYou + ': ' + d.servedBy : '';
       var stateEl = document.getElementById('ticketState');
       if(d.status === 'waiting') stateEl.textContent = d.ahead === 0 ? strings.nobody : strings.waiting;
       else stateEl.textContent = strings[d.status] || '';
@@ -2078,16 +2194,38 @@ function displayPage(ctx, branch) {
 <div class="display-body">
   <div class="display-branch">${esc(brandName(lang))} — ${esc(localName(branch, lang))}</div>
   <div class="display-lbl">${esc(t(lang, 'now_serving'))}</div>
-  <div class="display-num" id="curNum">—</div>
+  <div class="display-counters" id="counterGrid"><div class="display-num">—</div></div>
   <div class="display-next" id="nextNums"></div>
 </div>
 <script>
 (function(){
   var branchId = ${branch.id};
   var nextLabel = ${JSON.stringify(t(lang, 'next_numbers'))};
+  var counterLabel = ${JSON.stringify(t(lang, 'counter'))};
+  var availableLabel = ${JSON.stringify(t(lang, 'counter_available'))};
+  var busyLabel = ${JSON.stringify(t(lang, 'counter_busy'))};
+  function escHtml(x){ return String(x == null ? '' : x).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function poll(){
     fetch('/api/display/' + branchId).then(function(r){ return r.json(); }).then(function(d){
-      document.getElementById('curNum').textContent = d.current != null ? d.current : '—';
+      var grid = document.getElementById('counterGrid');
+      var counters = d.counters && d.counters.length ? d.counters
+        : (d.serving || []).map(function(x){
+            return { name: x.servedBy || '', number: x.number, service: x.service, state: 'serving' };
+          });
+      if(counters.length){
+        grid.innerHTML = counters.map(function(c){
+          var idle = c.number == null;
+          return '<div class="display-counter' + (idle ? ' idle' : '') + '">' +
+            '<div class="c-name">' + escHtml(counterLabel + ' ' + c.name) + '</div>' +
+            (idle
+              ? '<div class="c-available">' + escHtml(c.state === 'busy' ? busyLabel : availableLabel) + '</div>'
+              : '<div class="c-num">' + c.number + '</div>') +
+            '<div class="c-svc">' + escHtml(c.service || '') + '</div></div>';
+        }).join('');
+      } else {
+        grid.innerHTML = '<div class="display-num">—</div>';
+      }
       var el = document.getElementById('nextNums');
       if(d.next && d.next.length){
         el.innerHTML = nextLabel + ': ' + d.next.map(function(n){ return '<b>' + n + '</b>'; }).join('');
@@ -2228,7 +2366,7 @@ async function dashboardPage(ctx, query) {
   let totalWaiting = 0, totalTickets = 0, totalAppts = 0;
   const rows = (await Promise.all(branches.map(async (b) => {
     const waiting = await waitingCount(b.id, today);
-    const serving = await servingTicket(b.id, today);
+    const serving = await servingTickets(b.id, today);
     const tickets = (await dbGet(
       'SELECT COUNT(*) AS c FROM tickets WHERE branch_id = ? AND day = ?',
       b.id, today)).c;
@@ -2239,7 +2377,7 @@ async function dashboardPage(ctx, query) {
     return `<tr>
       <td><b>${esc(localName(b, lang))}</b><br>${statusBadge(lang, b.is_open)}</td>
       <td>${waiting}</td>
-      <td>${serving ? serving.number : '—'}</td>
+      <td>${serving.length ? serving.map((x) => `<b>${x.number}</b>${x.served_by ? ` ← ${esc(servedByLabel(lang, x))}` : ''}`).join('<br>') : '—'}</td>
       <td>${tickets}</td>
       <td>${appts}</td>
       <td>
@@ -2452,11 +2590,97 @@ async function queuePage(ctx, branch, query, mode = 'admin') {
   const tabs = branches.length > 1 ? branches.map((b) =>
     `<a href="${base}/queue/${b.id}" class="${b.id === branch.id ? 'active' : ''}">${esc(localName(b, lang))}</a>`
   ).join('') : '';
-  const serving = await servingTicket(branch.id, today);
+  const servingAll = await servingTickets(branch.id, today);
+  const mine = await myServingTicket(ctx, today);
+  const colleagues = servingAll.filter((tk) => !mine || tk.id !== mine.id);
   const waiting = await dbAll("SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number", branch.id, today);
   const finished = await dbAll(`SELECT * FROM tickets WHERE branch_id = ? AND day = ?
      AND status IN ('done','noshow','cancelled') ORDER BY number DESC LIMIT 30`, branch.id, today);
   const svcName = (tk) => lang === 'en' ? (tk.service_name_en || tk.service_name_ar) : tk.service_name_ar;
+  const mineBranch = mine && mine.branch_id !== branch.id ? await getBranch(mine.branch_id) : null;
+
+  const finishForms = (tk, formBase) => `
+       <div class="row-flex" style="justify-content:center;margin-top:14px">
+         <form class="inline-form" method="post" action="${formBase}/ticket/${tk.id}/done">
+           ${csrfField(ctx)}<button class="btn btn-small" type="submit">${esc(t(lang, 'done_btn'))}</button>
+         </form>
+         <form class="inline-form" method="post" action="${formBase}/ticket/${tk.id}/noshow">
+           ${csrfField(ctx)}<button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'noshow_btn'))}</button>
+         </form>
+       </div>`;
+
+  // My own current customer — the only actionable serving ticket on my screen.
+  const myCard = `<div class="card ticket ${mine ? 'serving' : ''}">
+  <div class="lbl">${esc(t(lang, 'my_current_customer'))} — ${esc(localName(branch, lang))} ${statusBadge(lang, branch.is_open)}</div>
+  <div class="big">${mine ? mine.number : '—'}</div>
+  ${mine
+    ? `<div class="state">${esc(svcName(mine))} · <span dir="ltr">${esc(mine.mobile)}</span></div>
+       ${mineBranch ? `<div class="hint">${esc(t(lang, 'branch'))}: <b>${esc(localName(mineBranch, lang))}</b></div>` : ''}
+       ${finishForms(mine, base)}`
+    : `<div class="state">${esc(t(lang, 'nobody_serving'))}</div>`}
+  ${mine
+    ? `<p class="hint" style="margin-top:14px;font-weight:700">${esc(t(lang, 'finish_current_first'))}</p>
+       <button class="btn btn-lime" type="button" disabled>${esc(t(lang, 'call_next'))}</button>`
+    : `<form method="post" action="${base}/queue/${branch.id}/next">
+    ${csrfField(ctx)}
+    <button class="btn btn-lime" type="submit" ${waiting.length ? '' : 'disabled'}>
+      ${esc(t(lang, 'call_next'))}${waiting.length ? ` (${waiting[0].number})` : ''}
+    </button>
+  </form>`}
+</div>`;
+
+  // Colleagues' current customers: visible for awareness, never actionable
+  // from a staff screen. In admin mode this becomes the per-employee
+  // overview (every employee + his current ticket) with force-finish.
+  let colleaguesCard = '';
+  if (mode === 'admin') {
+    const employees = await dbAll(
+      'SELECT * FROM employees WHERE active = 1 AND (all_branches = 1 OR branch_id = ?) ORDER BY name, id',
+      branch.id);
+    const slotRow = (who, tk) => `<div class="serving-row">
+      <span class="who">${esc(who)}</span>
+      ${tk
+        ? `<span class="n">${tk.number}</span>
+           <span class="meta">${esc(svcName(tk))} · <span dir="ltr">${esc(tk.mobile)}</span></span>
+           <span class="actions row-flex">
+             <form class="inline-form" method="post" action="/admin/ticket/${tk.id}/done">
+               ${csrfField(ctx)}<button class="btn btn-small" type="submit">${esc(t(lang, 'done_btn'))}</button>
+             </form>
+             <form class="inline-form" method="post" action="/admin/ticket/${tk.id}/noshow">
+               ${csrfField(ctx)}<button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'noshow_btn'))}</button>
+             </form>
+           </span>`
+        : `<span class="meta">${esc(t(lang, 'no_current_customer'))}</span>`}
+    </div>`;
+    const adminTicket = servingAll.find((tk) => tk.served_by_employee_id == null) || null;
+    const rows = [slotRow(t(lang, 'management'), adminTicket)];
+    for (const emp of employees) {
+      const tk = servingAll.find((x) => Number(x.served_by_employee_id) === Number(emp.id)) || null;
+      rows.push(slotRow(emp.name, tk));
+    }
+    // Serving tickets whose employee is not in the list above (e.g. legacy
+    // or reassigned) still show up so admin can force-finish them.
+    const listedIds = new Set(employees.map((e) => Number(e.id)));
+    for (const tk of servingAll) {
+      if (tk.served_by_employee_id != null && !listedIds.has(Number(tk.served_by_employee_id))) {
+        rows.push(slotRow(servedByLabel(lang, tk) || t(lang, 'employee'), tk));
+      }
+    }
+    colleaguesCard = `<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'staff_slots'))} — ${esc(localName(branch, lang))}</h3>
+<div class="serving-list">${rows.join('')}</div>
+</div>`;
+  } else if (colleagues.length) {
+    colleaguesCard = `<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'colleagues_serving'))}</h3>
+<div class="serving-list">${colleagues.map((tk) => `<div class="serving-row">
+  <span class="n">${tk.number}</span>
+  <span class="who">${esc(servedByLabel(lang, tk) || t(lang, 'employee'))}</span>
+  <span class="meta">${esc(svcName(tk))}</span>
+</div>`).join('')}</div>
+</div>`;
+  }
+
   const waitingRows = waiting.map((tk) => `<tr>
     <td><b style="font-size:20px">${tk.number}</b></td>
     <td>${esc(svcName(tk))}</td>
@@ -2472,32 +2696,12 @@ async function queuePage(ctx, branch, query, mode = 'admin') {
   const finishedRows = finished.map((tk) => `<tr>
     <td>${tk.number}</td><td>${esc(svcName(tk))}</td><td dir="ltr">${esc(tk.mobile)}</td>
     <td>${esc(t(lang, 'status_' + tk.status))}</td>
-    <td>${tk.served_by ? esc(tk.served_by) : '—'}</td>
+    <td>${tk.served_by ? esc(servedByLabel(lang, tk)) : '—'}</td>
   </tr>`).join('');
   const body = `${flashFromQuery(lang, query)}
 ${tabs ? `<nav class="admin-nav">${tabs}</nav>` : ''}
-<div class="card ticket ${serving ? 'serving' : ''}">
-  <div class="lbl">${esc(t(lang, 'current_serving'))} — ${esc(localName(branch, lang))} ${statusBadge(lang, branch.is_open)}</div>
-  <div class="big">${serving ? serving.number : '—'}</div>
-  ${serving
-    ? `<div class="state">${esc(svcName(serving))} · <span dir="ltr">${esc(serving.mobile)}</span></div>
-       ${serving.served_by ? `<div class="hint">${esc(t(lang, 'served_by'))}: <b>${esc(serving.served_by)}</b></div>` : ''}
-       <div class="row-flex" style="justify-content:center;margin-top:14px">
-         <form class="inline-form" method="post" action="${base}/ticket/${serving.id}/done">
-           ${csrfField(ctx)}<button class="btn btn-small" type="submit">${esc(t(lang, 'done_btn'))}</button>
-         </form>
-         <form class="inline-form" method="post" action="${base}/ticket/${serving.id}/noshow">
-           ${csrfField(ctx)}<button class="btn btn-small btn-danger" type="submit">${esc(t(lang, 'noshow_btn'))}</button>
-         </form>
-       </div>`
-    : `<div class="state">${esc(t(lang, 'nobody_serving'))}</div>`}
-  <form method="post" action="${base}/queue/${branch.id}/next">
-    ${csrfField(ctx)}
-    <button class="btn btn-lime" type="submit" ${waiting.length ? '' : 'disabled'}>
-      ${esc(t(lang, 'call_next'))}${waiting.length ? ` (${waiting[0].number})` : ''}
-    </button>
-  </form>
-</div>
+${myCard}
+${colleaguesCard}
 <div class="card">
 <h3 style="margin-top:0">${esc(t(lang, 'waiting_list'))} (${waiting.length})</h3>
 ${waiting.length
@@ -2853,15 +3057,18 @@ route('GET', '/display/:id', async (req, res, p, q, b, ctx) => {
 });
 
 // JSON APIs
-route('GET', '/api/ticket/:token', async (req, res, p) => {
+route('GET', '/api/ticket/:token', async (req, res, p, q, b, ctx) => {
   const ticket = await dbGet('SELECT * FROM tickets WHERE token = ?', p.token);
   if (!ticket) return sendJson(res, 404, { error: 'not_found' });
-  const serving = await servingTicket(ticket.branch_id, ticket.day);
+  const serving = await servingTickets(ticket.branch_id, ticket.day);
+  const lang = ctx.lang;
   return sendJson(res, 200, {
     number: ticket.number,
     status: ticket.status,
     ahead: await ticketAhead(ticket),
-    nowServing: serving ? serving.number : null,
+    nowServing: serving.length ? serving[0].number : null,
+    nowServingNumbers: serving.map((x) => x.number),
+    servedBy: ticket.status === 'serving' ? (servedByLabel(lang, ticket) || null) : null,
   });
 });
 route('GET', '/api/branch/:id/slots', async (req, res, p, q) => {
@@ -2871,19 +3078,66 @@ route('GET', '/api/branch/:id/slots', async (req, res, p, q) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return sendJson(res, 400, { error: 'bad_date' });
   return sendJson(res, 200, { slots: await slotsFor(branch.id, date) });
 });
-route('GET', '/api/display/:id', async (req, res, p) => {
+route('GET', '/api/display/:id', async (req, res, p, q, b, ctx) => {
   const branch = await getBranch(Number(p.id));
   if (!branch) return sendJson(res, 404, { error: 'not_found' });
   const today = todayStr();
-  const serving = await servingTicket(branch.id, today);
+  const serving = await servingTickets(branch.id, today);
   const next = (await dbAll("SELECT number FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number LIMIT 5", branch.id, today)).map((r) => r.number);
-  return sendJson(res, 200, { current: serving ? serving.number : null, next });
+  // One counter card per employee assigned to this branch (idle counters
+  // stay visible as «متاح»), plus management/legacy serving tickets.
+  const svcOf = (tk) => ctx.lang === 'en'
+    ? (tk.service_name_en || tk.service_name_ar) : tk.service_name_ar;
+  const employees = await dbAll(
+    'SELECT * FROM employees WHERE active = 1 AND (all_branches = 1 OR branch_id = ?) ORDER BY name, id',
+    branch.id);
+  const counters = [];
+  for (const emp of employees) {
+    const here = serving.find((tk) => Number(tk.served_by_employee_id) === Number(emp.id));
+    let state = 'available';
+    if (here) state = 'serving';
+    else {
+      const elsewhere = await dbGet(
+        "SELECT id FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id = ? LIMIT 1",
+        today, emp.id);
+      if (elsewhere) state = 'busy';
+    }
+    counters.push({
+      employeeId: emp.id,
+      name: emp.name,
+      number: here ? here.number : null,
+      service: here ? svcOf(here) : null,
+      state,
+    });
+  }
+  const listed = new Set(employees.map((e) => Number(e.id)));
+  for (const tk of serving) {
+    if (tk.served_by_employee_id == null || !listed.has(Number(tk.served_by_employee_id))) {
+      counters.push({
+        employeeId: tk.served_by_employee_id,
+        name: servedByLabel(ctx.lang, tk) || t(ctx.lang, 'management'),
+        number: tk.number,
+        service: svcOf(tk),
+        state: 'serving',
+      });
+    }
+  }
+  return sendJson(res, 200, {
+    current: serving.length ? serving[0].number : null,
+    serving: serving.map((tk) => ({
+      number: tk.number,
+      servedBy: servedByLabel(ctx.lang, tk) || null,
+      service: svcOf(tk),
+    })),
+    counters,
+    next,
+  });
 });
 async function queueApiHandler(req, res, p, q, b, ctx) {
   if (!ctx.user) return sendJson(res, 401, { error: 'unauthorized' });
   if (!canAccessBranch(ctx, Number(p.id))) return sendJson(res, 403, { error: 'forbidden' });
   const today = todayStr();
-  const rows = await dbAll(`SELECT id, number, status, served_by FROM tickets
+  const rows = await dbAll(`SELECT id, number, status, served_by, served_by_employee_id FROM tickets
      WHERE branch_id = ? AND day = ? AND status IN ('waiting','serving') ORDER BY number`, Number(p.id), today);
   return sendJson(res, 200, { tickets: rows });
 }
@@ -3091,21 +3345,29 @@ function callNextHandler(mode) {
     if (!requireBranchScope(req, res, ctx, branch.id)) return;
     const today = todayStr();
     const now = new Date().toISOString();
-    await withLock(() => dbTx(async (tx) => {
-      await tx.run(
-        `UPDATE tickets SET status = 'done', finished_at = ?,
-           served_by = COALESCE(served_by, ?)
-         WHERE branch_id = ? AND day = ? AND status = 'serving'`,
-        now, ctx.user.name, branch.id, today);
+    const me = callerIdentity(ctx);
+    // Locked: two employees calling at the same moment get two
+    // different tickets, never the same one.
+    const outcome = await withLock(() => dbTx(async (tx) => {
+      const mine = me.employeeId != null
+        ? await tx.get(
+          "SELECT id FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id = ? LIMIT 1",
+          today, me.employeeId)
+        : await tx.get(
+          "SELECT id FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id IS NULL LIMIT 1",
+          today);
+      if (mine) return 'busy';
       const next = await tx.get(
         "SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number LIMIT 1",
         branch.id, today);
-      if (next) {
-        await tx.run(
-          "UPDATE tickets SET status = 'serving', called_at = ?, served_by = ? WHERE id = ?",
-          now, ctx.user.name, next.id);
-      }
+      if (!next) return 'empty';
+      await tx.run(
+        `UPDATE tickets SET status = 'serving', called_at = ?, served_by = ?,
+           served_by_employee_id = ? WHERE id = ? AND status = 'waiting'`,
+        now, me.name, me.employeeId, next.id);
+      return 'called';
     }));
+    if (outcome === 'busy') return redirect(res, `/${mode}/queue/${branch.id}?err=busy`);
     return redirect(res, `/${mode}/queue/${branch.id}`);
   };
 }
@@ -3114,9 +3376,36 @@ function ticketAction(mode, status) {
     if (!await guardMode(req, res, ctx, b, mode)) return;
     const ticket = await dbGet('SELECT * FROM tickets WHERE id = ?', Number(p.id));
     if (!ticket) return redirect(res, mode === 'staff' ? '/staff' : '/admin');
-    if (!requireBranchScope(req, res, ctx, ticket.branch_id)) return;
-    await dbRun(`UPDATE tickets SET status = ?, finished_at = ?,
-         served_by = COALESCE(served_by, ?) WHERE id = ?`, status, new Date().toISOString(), ctx.user.name, ticket.id);
+    const isAdmin = mode === 'admin';
+    if (status === 'cancelled') {
+      // Cancelling a waiting ticket is shared-queue work; a serving
+      // ticket can only be finished by its owner (or admin).
+      if (ticket.status === 'serving' && !isAdmin && !isMyTicket(ctx, ticket)) {
+        return sendHtml(res, 403, forbiddenPage(ctx));
+      }
+      if (!isAdmin && !canAccessBranch(ctx, ticket.branch_id) && !isMyTicket(ctx, ticket)) {
+        return sendHtml(res, 403, forbiddenPage(ctx));
+      }
+    } else {
+      // done / noshow: only the employee serving this ticket, or admin
+      // force-finishing any employee's ticket.
+      if (!isAdmin && !isMyTicket(ctx, ticket)) {
+        return sendHtml(res, 403, forbiddenPage(ctx));
+      }
+    }
+    await withLock(async () => {
+      if (status === 'cancelled') {
+        await dbRun(`UPDATE tickets SET status = 'cancelled', finished_at = ?
+           WHERE id = ? AND status = 'waiting'`, new Date().toISOString(), ticket.id);
+      } else {
+        const me = callerIdentity(ctx);
+        await dbRun(`UPDATE tickets SET status = ?, finished_at = ?,
+             served_by = COALESCE(served_by, ?),
+             served_by_employee_id = COALESCE(served_by_employee_id, ?)
+           WHERE id = ? AND status = 'serving'`,
+          status, new Date().toISOString(), me.name, me.employeeId, ticket.id);
+      }
+    });
     return redirect(res, `/${mode}/queue/${ticket.branch_id}`);
   };
 }
@@ -3245,8 +3534,10 @@ route('POST', '/admin/employees/:id', async (req, res, p, q, b, ctx) => {
   const active = b.active ? 1 : 0;
   if (!name) return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_name_required')));
   if (!choice) return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_not_found')));
-  // disabling invalidates live sessions via session_version bump
+  // disabling invalidates live sessions via session_version bump and
+  // returns his current customer to the waiting queue
   const bump = emp.active && !active ? 1 : 0;
+  if (bump) await returnEmployeeTicketToWaiting(emp.id);
   await dbRun(`UPDATE employees SET name = ?, branch_id = ?, all_branches = ?, active = ?,
        session_version = session_version + ? WHERE id = ?`, name, choice.branch_id, choice.all_branches, active, bump, emp.id);
   return redirect(res, `/admin/employees/${emp.id}/edit?ok=saved`);
@@ -3255,6 +3546,7 @@ route('POST', '/admin/employees/:id/toggle', async (req, res, p, q, b, ctx) => {
   if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
   const emp = await dbGet('SELECT * FROM employees WHERE id = ?', Number(p.id));
   if (emp) {
+    if (emp.active) await returnEmployeeTicketToWaiting(emp.id);
     await dbRun('UPDATE employees SET active = ?, session_version = session_version + 1 WHERE id = ?', emp.active ? 0 : 1, emp.id);
   }
   return redirect(res, '/admin/employees?ok=done');
@@ -3279,6 +3571,7 @@ route('POST', '/admin/employees/:id/reset-password', async (req, res, p, q, b, c
 });
 route('POST', '/admin/employees/:id/delete', async (req, res, p, q, b, ctx) => {
   if (!await requireAdmin(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
+  await returnEmployeeTicketToWaiting(Number(p.id));
   await dbRun('DELETE FROM employees WHERE id = ?', Number(p.id));
   return redirect(res, '/admin/employees?ok=done');
 });
