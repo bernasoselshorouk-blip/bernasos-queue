@@ -1715,13 +1715,13 @@ function layout(lang, title, body, opts = {}) {
 <body>
 <div class="${wrapClass}">
 <header class="top">
-  <a href="/" style="display:flex;align-items:center;gap:12px">
+  <div style="display:flex;align-items:center;gap:12px;cursor:default">
     <span class="logo">${LOGO_SVG}</span>
     <span>
       <span class="brand">${esc(brandName(lang))}</span><br>
       <span class="tagline">${esc(tagline(lang))}</span>
     </span>
-  </a>
+  </div>
   <a class="lang-switch" href="?lang=${other}">${otherLabel}</a>
 </header>
 ${body}
