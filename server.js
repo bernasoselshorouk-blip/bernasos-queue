@@ -269,7 +269,11 @@ CREATE TABLE IF NOT EXISTS tickets (
   called_at TEXT,
   finished_at TEXT,
   served_by TEXT,
-  served_by_employee_id INTEGER
+  served_by_employee_id INTEGER,
+  customer_name TEXT,
+  source TEXT NOT NULL DEFAULT 'self',
+  added_by TEXT,
+  added_by_employee_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_branch_day ON tickets(branch_id, day, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_mobile ON tickets(mobile, branch_id, day, status);
@@ -364,7 +368,11 @@ CREATE TABLE IF NOT EXISTS tickets (
   called_at TEXT,
   finished_at TEXT,
   served_by TEXT,
-  served_by_employee_id INTEGER
+  served_by_employee_id INTEGER,
+  customer_name TEXT,
+  source TEXT NOT NULL DEFAULT 'self',
+  added_by TEXT,
+  added_by_employee_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_branch_day ON tickets(branch_id, day, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_mobile ON tickets(mobile, branch_id, day, status);
@@ -470,6 +478,10 @@ async function initDb() {
     await dbExec(PG_SCHEMA);
     await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS served_by TEXT');
     await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS served_by_employee_id INTEGER');
+    await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS customer_name TEXT');
+    await dbExec("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'self'");
+    await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS added_by TEXT');
+    await dbExec('ALTER TABLE tickets ADD COLUMN IF NOT EXISTS added_by_employee_id INTEGER');
   } else {
     await dbExec(SQLITE_SCHEMA);
     // migrations for databases created before employee accounts / per-employee slots
@@ -479,6 +491,18 @@ async function initDb() {
     }
     if (!cols.includes('served_by_employee_id')) {
       await dbExec('ALTER TABLE tickets ADD COLUMN served_by_employee_id INTEGER');
+    }
+    if (!cols.includes('customer_name')) {
+      await dbExec('ALTER TABLE tickets ADD COLUMN customer_name TEXT');
+    }
+    if (!cols.includes('source')) {
+      await dbExec("ALTER TABLE tickets ADD COLUMN source TEXT NOT NULL DEFAULT 'self'");
+    }
+    if (!cols.includes('added_by')) {
+      await dbExec('ALTER TABLE tickets ADD COLUMN added_by TEXT');
+    }
+    if (!cols.includes('added_by_employee_id')) {
+      await dbExec('ALTER TABLE tickets ADD COLUMN added_by_employee_id INTEGER');
     }
   }
   await dbExec('CREATE INDEX IF NOT EXISTS idx_tickets_serving_employee ON tickets(day, status, served_by_employee_id)');
@@ -753,6 +777,23 @@ const STR = {
     qr_hint_branch: 'اطبع الملصق وحطه عند مدخل الفرع أو الكاونتر. العميل يمسح الكود بموبايله فيفتح صفحة حجز الفرع ده على طول وياخد دوره من غير ما يقف في طابور.',
     qr_hint_all: 'اطبع الملصق وحطه في مكان واضح. العميل يمسح الكود بموبايله فيختار الفرع ويحجز دوره على طول.',
     qr_domain_note: 'الكود مربوط برابط الموقع الحالي. لو الدومين اتغير، اطبع ملصق جديد من هنا.',
+    // walk-in customers added manually by staff
+    add_customer: 'إضافة عميل',
+    add_customer_hint: 'لو العميل مش عارف يحجز من موبايله، ضيفه هنا وهياخد رقم في الدور زي أي عميل.',
+    customer: 'العميل',
+    customer_name_optional: 'اسم العميل (اختياري)',
+    mobile_optional: 'رقم الموبايل (اختياري)',
+    add_to_queue: 'ضيفه للدور',
+    walkin_added: 'اتضاف العميل للدور. قوله رقمه:',
+    walkin_duplicate: 'رقم الموبايل ده عنده دور شغال أصلاً في الفرع ده. قوله رقمه:',
+    serve_now: 'استقبله دلوقتي',
+    ahead_of_them: 'قدامه',
+    nobody_ahead_them: 'مفيش حد قدامه، هو اللي جاي',
+    source: 'المصدر',
+    source_manual: 'يدوي',
+    source_self: 'حجز ذاتي',
+    source_appointment: 'حجز مسبق',
+    err_not_first: 'العميل ده مش الأول في الانتظار دلوقتي. نادي على اللي بعده لما ييجي دوره.',
   },
   en: {
     dir: 'ltr',
@@ -950,6 +991,23 @@ const STR = {
     qr_hint_branch: 'Print the poster and put it at the branch entrance or counter. The customer scans the code with their phone and this branch\'s booking page opens right away, so they take their turn without standing in line.',
     qr_hint_all: 'Print the poster and put it somewhere visible. The customer scans the code with their phone, picks a branch, and books their turn right away.',
     qr_domain_note: 'The code points to the current site address. If the domain changes, print a new poster from here.',
+    // walk-in customers added manually by staff
+    add_customer: 'Add customer',
+    add_customer_hint: "If the customer can't book from their phone, add them here and they will take a number in the queue like anyone else.",
+    customer: 'Customer',
+    customer_name_optional: 'Customer name (optional)',
+    mobile_optional: 'Mobile number (optional)',
+    add_to_queue: 'Add to queue',
+    walkin_added: 'Customer added to the queue. Tell them their number:',
+    walkin_duplicate: 'This mobile number already has an active ticket at this branch. Their number is:',
+    serve_now: 'Serve them now',
+    ahead_of_them: 'Ahead of them',
+    nobody_ahead_them: 'Nobody ahead of them — they are next',
+    source: 'Source',
+    source_manual: 'Manual',
+    source_self: 'Self-booked',
+    source_appointment: 'Advance appointment',
+    err_not_first: 'This customer is not first in the waiting queue right now. Call the next one when their turn comes.',
   },
 };
 function t(lang, key) {
@@ -1728,6 +1786,7 @@ function flashFromQuery(lang, query) {
   if (query.ok === 'done') return alertHtml('ok', t(lang, 'done_ok'));
   if (query.err === 'busy') return alertHtml('warn', t(lang, 'err_already_serving'));
   if (query.err === 'notyours') return alertHtml('error', t(lang, 'err_not_your_ticket'));
+  if (query.err === 'notfirst') return alertHtml('warn', t(lang, 'err_not_first'));
   return '';
 }
 
@@ -1791,6 +1850,17 @@ function servedByLabel(lang, ticket) {
   if (!ticket || !ticket.served_by) return '';
   return ticket.served_by === 'الإدارة' ? t(lang, 'management') : ticket.served_by;
 }
+// Where a ticket came from: customer self-booking, added manually by a
+// staff member (walk-in), or pulled in from an advance appointment.
+function sourceLabel(lang, ticket) {
+  if (!ticket) return '';
+  const who = ticket.added_by
+    ? ' — ' + (ticket.added_by === 'الإدارة' ? t(lang, 'management') : ticket.added_by)
+    : '';
+  if (ticket.source === 'manual') return t(lang, 'source_manual') + who;
+  if (ticket.source === 'appointment') return t(lang, 'source_appointment') + who;
+  return t(lang, 'source_self');
+}
 async function returnEmployeeTicketToWaiting(employeeId) {
   // Disabled/deleted employee: his current customer goes back to the
   // waiting queue (ordered by number, so effectively at the front).
@@ -1802,25 +1872,33 @@ async function ticketAhead(ticket) {
   if (ticket.status !== 'waiting') return 0;
   return (await dbGet("SELECT COUNT(*) AS c FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' AND number < ?", ticket.branch_id, ticket.day, ticket.number)).c;
 }
-async function createTicket(branch, service, mobile) {
+async function createTicket(branch, service, mobile, opts = {}) {
   // Locked so two simultaneous bookings cannot take the same number.
+  // opts: { customerName, source, addedBy, addedByEmployeeId } for walk-ins
+  // added manually by staff (mobile may be empty then) and for tickets
+  // pulled in from advance appointments. Duplicate-mobile protection only
+  // applies when a mobile number was actually given.
   return withLock(async () => {
     const day = todayStr();
-    const existing = await dbGet(
-      `SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND mobile = ?
-       AND status IN ('waiting','serving') ORDER BY id DESC LIMIT 1`,
-      branch.id, day, mobile);
-    if (existing) return { ticket: existing, duplicate: true };
+    if (mobile) {
+      const existing = await dbGet(
+        `SELECT * FROM tickets WHERE branch_id = ? AND day = ? AND mobile = ?
+         AND status IN ('waiting','serving') ORDER BY id DESC LIMIT 1`,
+        branch.id, day, mobile);
+      if (existing) return { ticket: existing, duplicate: true };
+    }
     const maxRow = await dbGet(
       'SELECT COALESCE(MAX(number), 0) AS m FROM tickets WHERE branch_id = ? AND day = ?',
       branch.id, day);
     const number = maxRow.m + 1;
     const token = newToken();
     const ticketId = await dbInsert(
-      `INSERT INTO tickets (branch_id, service_id, service_name_ar, service_name_en, mobile, number, token, status, day, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)`,
-      branch.id, service.id, service.name_ar, service.name_en, mobile, number, token, day,
-      new Date().toISOString());
+      `INSERT INTO tickets (branch_id, service_id, service_name_ar, service_name_en, mobile, number, token, status, day, created_at, customer_name, source, added_by, added_by_employee_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?)`,
+      branch.id, service.id, service.name_ar, service.name_en, mobile || '', number, token, day,
+      new Date().toISOString(),
+      opts.customerName || null, opts.source || 'self',
+      opts.addedBy || null, opts.addedByEmployeeId != null ? opts.addedByEmployeeId : null);
     const ticket = await dbGet('SELECT * FROM tickets WHERE id = ?', ticketId);
     return { ticket, duplicate: false };
   });
@@ -1985,7 +2063,7 @@ ${query.dup ? alertHtml('warn', t(lang, 'duplicate_note')) : ''}
 <div class="card">
   <div class="kv"><span class="k">${esc(t(lang, 'branch'))}</span><span class="v">${esc(localName(branch, lang))}</span></div>
   <div class="kv"><span class="k">${esc(t(lang, 'service'))}</span><span class="v">${esc(serviceName)}</span></div>
-  <div class="kv"><span class="k">${esc(t(lang, 'mobile'))}</span><span class="v" dir="ltr">${esc(ticket.mobile)}</span></div>
+  <div class="kv"><span class="k">${esc(t(lang, 'mobile'))}</span><span class="v" dir="ltr">${ticket.mobile ? esc(ticket.mobile) : '—'}</span></div>
 </div>
 ${active ? `<p class="sub" style="text-align:center">${esc(t(lang, 'keep_page'))}</p>` : ''}
 ${ticket.status === 'waiting' ? `
@@ -2582,7 +2660,7 @@ async function servicesAdminPage(ctx, query) {
   return adminLayout(lang, t(lang, 'services'), 'services', body, ctx);
 }
 
-async function queuePage(ctx, branch, query, mode = 'admin') {
+async function queuePage(ctx, branch, query, mode = 'admin', opts = {}) {
   const { lang } = ctx;
   const today = todayStr();
   const base = mode === 'staff' ? '/staff' : '/admin';
@@ -2614,7 +2692,8 @@ async function queuePage(ctx, branch, query, mode = 'admin') {
   <div class="lbl">${esc(t(lang, 'my_current_customer'))} — ${esc(localName(branch, lang))} ${statusBadge(lang, branch.is_open)}</div>
   <div class="big">${mine ? mine.number : '—'}</div>
   ${mine
-    ? `<div class="state">${esc(svcName(mine))} · <span dir="ltr">${esc(mine.mobile)}</span></div>
+    ? `<div class="state">${mine.customer_name ? esc(mine.customer_name) + ' · ' : ''}${esc(svcName(mine))}${mine.mobile ? ` · <span dir="ltr">${esc(mine.mobile)}</span>` : ''}</div>
+       <div class="hint">${esc(sourceLabel(lang, mine))}</div>
        ${mineBranch ? `<div class="hint">${esc(t(lang, 'branch'))}: <b>${esc(localName(mineBranch, lang))}</b></div>` : ''}
        ${finishForms(mine, base)}`
     : `<div class="state">${esc(t(lang, 'nobody_serving'))}</div>`}
@@ -2641,7 +2720,7 @@ async function queuePage(ctx, branch, query, mode = 'admin') {
       <span class="who">${esc(who)}</span>
       ${tk
         ? `<span class="n">${tk.number}</span>
-           <span class="meta">${esc(svcName(tk))} · <span dir="ltr">${esc(tk.mobile)}</span></span>
+           <span class="meta">${tk.customer_name ? esc(tk.customer_name) + ' · ' : ''}${esc(svcName(tk))}${tk.mobile ? ` · <span dir="ltr">${esc(tk.mobile)}</span>` : ''} · ${esc(sourceLabel(lang, tk))}</span>
            <span class="actions row-flex">
              <form class="inline-form" method="post" action="/admin/ticket/${tk.id}/done">
                ${csrfField(ctx)}<button class="btn btn-small" type="submit">${esc(t(lang, 'done_btn'))}</button>
@@ -2676,15 +2755,17 @@ async function queuePage(ctx, branch, query, mode = 'admin') {
 <div class="serving-list">${colleagues.map((tk) => `<div class="serving-row">
   <span class="n">${tk.number}</span>
   <span class="who">${esc(servedByLabel(lang, tk) || t(lang, 'employee'))}</span>
-  <span class="meta">${esc(svcName(tk))}</span>
+  <span class="meta">${tk.customer_name ? esc(tk.customer_name) + ' · ' : ''}${esc(svcName(tk))} · ${esc(sourceLabel(lang, tk))}</span>
 </div>`).join('')}</div>
 </div>`;
   }
 
   const waitingRows = waiting.map((tk) => `<tr>
     <td><b style="font-size:20px">${tk.number}</b></td>
+    <td>${tk.customer_name ? esc(tk.customer_name) : '—'}</td>
     <td>${esc(svcName(tk))}</td>
-    <td dir="ltr">${esc(tk.mobile)}</td>
+    <td dir="ltr">${tk.mobile ? esc(tk.mobile) : '—'}</td>
+    <td>${esc(sourceLabel(lang, tk))}</td>
     <td>${minutesAgo(tk.created_at)} ${esc(t(lang, 'minute'))}</td>
     <td>
       <form class="inline-form" method="post" action="${base}/ticket/${tk.id}/cancel">
@@ -2694,28 +2775,88 @@ async function queuePage(ctx, branch, query, mode = 'admin') {
     </td>
   </tr>`).join('');
   const finishedRows = finished.map((tk) => `<tr>
-    <td>${tk.number}</td><td>${esc(svcName(tk))}</td><td dir="ltr">${esc(tk.mobile)}</td>
+    <td>${tk.number}</td>
+    <td>${tk.customer_name ? esc(tk.customer_name) : '—'}</td>
+    <td>${esc(svcName(tk))}</td><td dir="ltr">${tk.mobile ? esc(tk.mobile) : '—'}</td>
+    <td>${esc(sourceLabel(lang, tk))}</td>
     <td>${esc(t(lang, 'status_' + tk.status))}</td>
     <td>${tk.served_by ? esc(servedByLabel(lang, tk)) : '—'}</td>
   </tr>`).join('');
+  // Result of a manual add: big number to tell/write for the customer,
+  // how many are ahead, and a one-tap serve-now when this employee is
+  // free and the ticket is first in the waiting queue. Kept in the query
+  // string (?added= / ?dupwalk=) so the auto-refresh keeps it visible.
+  let resultCard = '';
+  const resultId = Number(query.added || query.dupwalk || 0);
+  if (resultId) {
+    const tk = await dbGet(
+      'SELECT * FROM tickets WHERE id = ? AND branch_id = ? AND day = ?',
+      resultId, branch.id, today);
+    if (tk) {
+      const ahead = await ticketAhead(tk);
+      const canServeNow = !mine && tk.status === 'waiting' &&
+        waiting.length > 0 && waiting[0].id === tk.id;
+      resultCard = `<div class="card ticket ${tk.status === 'serving' ? 'serving' : ''}">
+  <div class="lbl">${esc(t(lang, query.dupwalk ? 'walkin_duplicate' : 'walkin_added'))}</div>
+  <div class="big">${tk.number}</div>
+  <div class="state">${tk.customer_name ? esc(tk.customer_name) + ' · ' : ''}${esc(svcName(tk))}</div>
+  ${tk.status === 'waiting'
+    ? `<div class="hint" style="font-size:16px;font-weight:800">${ahead === 0
+        ? esc(t(lang, 'nobody_ahead_them'))
+        : `${esc(t(lang, 'ahead_of_them'))}: ${ahead}`}</div>`
+    : ''}
+  ${canServeNow ? `<form method="post" action="${base}/ticket/${tk.id}/serve-now" style="margin-top:14px">
+    ${csrfField(ctx)}
+    <button class="btn btn-lime" type="submit">${esc(t(lang, 'serve_now'))} (${tk.number})</button>
+  </form>` : ''}
+</div>`;
+    }
+  }
+
+  // Add a walk-in customer manually (customer has no phone / can't book).
+  const formVals = opts.form || {};
+  const addCustomerCard = `<div class="card">
+<h3 style="margin-top:0">${esc(t(lang, 'add_customer'))} — ${esc(localName(branch, lang))}</h3>
+<p class="sub">${esc(t(lang, 'add_customer_hint'))}</p>
+${alertHtml('error', opts.error)}
+<form method="post" action="${base}/queue/${branch.id}/add-customer">
+  ${csrfField(ctx)}
+  <div class="grid2">
+    <div><label for="walkin_name">${esc(t(lang, 'customer_name_optional'))}</label>
+    <input id="walkin_name" type="text" name="customer_name" maxlength="80" value="${esc(formVals.customer_name || '')}"></div>
+    <div><label for="walkin_mobile">${esc(t(lang, 'mobile_optional'))}</label>
+    <input id="walkin_mobile" type="tel" inputmode="tel" name="mobile" placeholder="${esc(t(lang, 'mobile_hint'))}" value="${esc(formVals.mobile || '')}"></div>
+  </div>
+  <label for="walkin_service">${esc(t(lang, 'service'))}</label>
+  <select id="walkin_service" name="service_id" required>${serviceOptions(lang, formVals.service_id, await getServices())}</select>
+  <button class="btn" type="submit">${esc(t(lang, 'add_to_queue'))}</button>
+</form>
+</div>`;
+
   const body = `${flashFromQuery(lang, query)}
 ${tabs ? `<nav class="admin-nav">${tabs}</nav>` : ''}
+${resultCard}
 ${myCard}
+${addCustomerCard}
 ${colleaguesCard}
 <div class="card">
 <h3 style="margin-top:0">${esc(t(lang, 'waiting_list'))} (${waiting.length})</h3>
 ${waiting.length
   ? `<div class="table-scroll"><table class="data">
-     <tr><th>${esc(t(lang, 'number'))}</th><th>${esc(t(lang, 'service'))}</th>
-     <th>${esc(t(lang, 'mobile'))}</th><th>${esc(t(lang, 'waited'))}</th><th></th></tr>
+     <tr><th>${esc(t(lang, 'number'))}</th><th>${esc(t(lang, 'customer'))}</th>
+     <th>${esc(t(lang, 'service'))}</th>
+     <th>${esc(t(lang, 'mobile'))}</th><th>${esc(t(lang, 'source'))}</th>
+     <th>${esc(t(lang, 'waited'))}</th><th></th></tr>
      ${waitingRows}</table></div>`
   : `<p class="sub">${esc(t(lang, 'no_waiting'))}</p>`}
 </div>
 ${finished.length ? `<div class="card">
 <h3 style="margin-top:0">${esc(t(lang, 'today_finished'))}</h3>
 <div class="table-scroll"><table class="data">
-<tr><th>${esc(t(lang, 'number'))}</th><th>${esc(t(lang, 'service'))}</th>
-<th>${esc(t(lang, 'mobile'))}</th><th></th><th>${esc(t(lang, 'served_by_short'))}</th></tr>
+<tr><th>${esc(t(lang, 'number'))}</th><th>${esc(t(lang, 'customer'))}</th>
+<th>${esc(t(lang, 'service'))}</th>
+<th>${esc(t(lang, 'mobile'))}</th><th>${esc(t(lang, 'source'))}</th>
+<th></th><th>${esc(t(lang, 'served_by_short'))}</th></tr>
 ${finishedRows}</table></div>
 </div>` : ''}
 <script>
@@ -3137,7 +3278,8 @@ async function queueApiHandler(req, res, p, q, b, ctx) {
   if (!ctx.user) return sendJson(res, 401, { error: 'unauthorized' });
   if (!canAccessBranch(ctx, Number(p.id))) return sendJson(res, 403, { error: 'forbidden' });
   const today = todayStr();
-  const rows = await dbAll(`SELECT id, number, status, served_by, served_by_employee_id FROM tickets
+  const rows = await dbAll(`SELECT id, number, status, served_by, served_by_employee_id,
+     customer_name, source, added_by FROM tickets
      WHERE branch_id = ? AND day = ? AND status IN ('waiting','serving') ORDER BY number`, Number(p.id), today);
   return sendJson(res, 200, { tickets: rows });
 }
@@ -3437,14 +3579,88 @@ function appointmentPullHandler(mode) {
     const svc = service || {
       id: null, name_ar: appt.service_name_ar, name_en: appt.service_name_en,
     };
-    const { ticket } = await createTicket(branch, svc, appt.mobile);
+    const me = callerIdentity(ctx);
+    const { ticket } = await createTicket(branch, svc, appt.mobile, {
+      source: 'appointment', addedBy: me.name, addedByEmployeeId: me.employeeId,
+    });
     await dbRun("UPDATE appointments SET status = 'arrived', ticket_id = ? WHERE id = ?", ticket.id, appt.id);
     return redirect(res, `/${mode}/queue/${branch.id}?ok=done`);
+  };
+}
+function addCustomerHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, b, mode)) return;
+    const { lang } = ctx;
+    const branch = await getBranch(Number(p.id));
+    if (!branch) return redirect(res, mode === 'staff' ? '/staff' : '/admin');
+    // Employees can only add walk-ins to their own branch (server-side).
+    if (!requireBranchScope(req, res, ctx, branch.id)) return;
+    const customerName = String(b.customer_name || '').trim().slice(0, 80);
+    const mobileRaw = String(b.mobile || '').trim();
+    const service = await getService(Number(b.service_id));
+    const fail = async (error) => sendHtml(res, 400, await queuePage(ctx, branch, {}, mode, {
+      error,
+      form: { customer_name: customerName, mobile: mobileRaw, service_id: b.service_id },
+    }));
+    if (!service) return fail(t(lang, 'err_choose_service'));
+    let mobile = '';
+    if (mobileRaw) {
+      mobile = normalizeMobile(mobileRaw);
+      if (!mobile) return fail(t(lang, 'err_invalid_mobile'));
+    }
+    const me = callerIdentity(ctx);
+    const { ticket, duplicate } = await createTicket(branch, service, mobile, {
+      customerName: customerName || null,
+      source: 'manual',
+      addedBy: me.name,
+      addedByEmployeeId: me.employeeId,
+    });
+    if (duplicate) {
+      return redirect(res, `/${mode}/queue/${branch.id}?dupwalk=${ticket.id}`);
+    }
+    return redirect(res, `/${mode}/queue/${branch.id}?added=${ticket.id}`);
+  };
+}
+function serveNowHandler(mode) {
+  return async (req, res, p, q, b, ctx) => {
+    if (!await guardMode(req, res, ctx, b, mode)) return;
+    const ticket = await dbGet('SELECT * FROM tickets WHERE id = ?', Number(p.id));
+    if (!ticket) return redirect(res, mode === 'staff' ? '/staff' : '/admin');
+    if (!requireBranchScope(req, res, ctx, ticket.branch_id)) return;
+    const today = todayStr();
+    const now = new Date().toISOString();
+    const me = callerIdentity(ctx);
+    // Locked + transactional, same as call-next: only when this employee
+    // is free and the ticket is first in the waiting queue.
+    const outcome = await withLock(() => dbTx(async (tx) => {
+      const mine = me.employeeId != null
+        ? await tx.get(
+          "SELECT id FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id = ? LIMIT 1",
+          today, me.employeeId)
+        : await tx.get(
+          "SELECT id FROM tickets WHERE day = ? AND status = 'serving' AND served_by_employee_id IS NULL LIMIT 1",
+          today);
+      if (mine) return 'busy';
+      const first = await tx.get(
+        "SELECT id FROM tickets WHERE branch_id = ? AND day = ? AND status = 'waiting' ORDER BY number LIMIT 1",
+        ticket.branch_id, today);
+      if (!first || Number(first.id) !== Number(ticket.id)) return 'notfirst';
+      const upd = await tx.run(
+        `UPDATE tickets SET status = 'serving', called_at = ?, served_by = ?,
+           served_by_employee_id = ? WHERE id = ? AND status = 'waiting'`,
+        now, me.name, me.employeeId, ticket.id);
+      return upd.changes ? 'called' : 'notfirst';
+    }));
+    if (outcome === 'busy') return redirect(res, `/${mode}/queue/${ticket.branch_id}?err=busy`);
+    if (outcome === 'notfirst') return redirect(res, `/${mode}/queue/${ticket.branch_id}?err=notfirst`);
+    return redirect(res, `/${mode}/queue/${ticket.branch_id}`);
   };
 }
 for (const mode of ['admin', 'staff']) {
   route('GET', `/${mode}/queue/:id`, queuePageHandler(mode));
   route('POST', `/${mode}/queue/:id/next`, callNextHandler(mode));
+  route('POST', `/${mode}/queue/:id/add-customer`, addCustomerHandler(mode));
+  route('POST', `/${mode}/ticket/:id/serve-now`, serveNowHandler(mode));
   route('POST', `/${mode}/ticket/:id/done`, ticketAction(mode, 'done'));
   route('POST', `/${mode}/ticket/:id/noshow`, ticketAction(mode, 'noshow'));
   route('POST', `/${mode}/ticket/:id/cancel`, ticketAction(mode, 'cancelled'));
