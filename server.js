@@ -763,7 +763,6 @@ const STR = {
     go_staff_panel: 'روح للوحة الموظفين',
     no_branch_assigned: 'مش متعيّن لك فرع لسه. كلم المدير يعيّن لك فرع عشان تقدر تستقبل العملاء.',
     my_branch: 'فرعك',
-    change_my_password: 'تغيير كلمة السر بتاعتي',
     employee_hint: 'الموظف يقدر يستقبل العملاء ويدير الدور في فرعه بس، ومش يقدر يدخل إعدادات النظام.',
     no_employees: 'مفيش موظفين لسه. ضيف أول موظف من تحت.',
     // QR booking poster
@@ -977,7 +976,6 @@ const STR = {
     go_staff_panel: 'Go to the staff panel',
     no_branch_assigned: 'No branch is assigned to you yet. Ask the admin to assign you a branch so you can receive customers.',
     my_branch: 'Your branch',
-    change_my_password: 'Change my password',
     employee_hint: 'An employee can receive customers and manage the queue at his branch only, and cannot access system settings.',
     no_employees: 'No employees yet. Add the first one below.',
     // QR booking poster
@@ -1060,7 +1058,7 @@ async function verifySession(token) {
       if (!emp || !emp.active || emp.session_version !== (data.v || 1)) return null;
       return {
         role: 'employee', id: emp.id, username: emp.username, name: emp.name,
-        branch_id: emp.branch_id, all_branches: !!emp.all_branches,
+        branch_id: emp.branch_id, all_branches: false,
         session_version: emp.session_version,
       };
     }
@@ -1077,7 +1075,10 @@ async function verifySession(token) {
 }
 function canAccessBranch(ctx, branchId) {
   if (!ctx.user) return false;
-  if (ctx.user.role === 'admin' || ctx.user.all_branches) return true;
+  if (ctx.user.role === 'admin') return true;
+  // Employees are locked to the branch the admin assigned them; only the
+  // admin can move an employee to another branch. The legacy all_branches
+  // flag no longer grants an employee access to other branches.
   return ctx.user.branch_id != null && Number(ctx.user.branch_id) === Number(branchId);
 }
 async function usernameTaken(username, exceptEmployeeId) {
@@ -1752,8 +1753,6 @@ ${body}`;
 function staffLayout(lang, title, active, body, ctx) {
   const links = [
     ['/staff', 'queue_control'],
-    ['/staff/appointments', 'appointments'],
-    ['/staff/password', 'change_my_password'],
   ];
   if (ctx.admin) links.unshift(['/admin', 'admin']);
   const nav = links.map(([href, key]) =>
@@ -2707,7 +2706,7 @@ async function queuePage(ctx, branch, query, mode = 'admin', opts = {}) {
   const today = todayStr();
   const base = mode === 'staff' ? '/staff' : '/admin';
   const branches = (await getBranches()).filter((b) => canAccessBranch(ctx, b.id));
-  const tabs = branches.length > 1 ? branches.map((b) =>
+  const tabs = (mode === 'admin' && branches.length > 1) ? branches.map((b) =>
     `<a href="${base}/queue/${b.id}" class="${b.id === branch.id ? 'active' : ''}">${esc(localName(b, lang))}</a>`
   ).join('') : '';
   const servingAll = await servingTickets(branch.id, today);
@@ -2756,7 +2755,7 @@ async function queuePage(ctx, branch, query, mode = 'admin', opts = {}) {
   let colleaguesCard = '';
   if (mode === 'admin') {
     const employees = await dbAll(
-      'SELECT * FROM employees WHERE active = 1 AND (all_branches = 1 OR branch_id = ?) ORDER BY name, id',
+      'SELECT * FROM employees WHERE active = 1 AND branch_id = ? ORDER BY name, id',
       branch.id);
     const slotRow = (who, tk) => `<div class="serving-row">
       <span class="who">${esc(who)}</span>
@@ -2935,7 +2934,7 @@ async function appointmentsAdminPage(ctx, query, mode = 'admin') {
   const today = todayStr();
   const base = mode === 'staff' ? '/staff' : '/admin';
   const branches = (await getBranches()).filter((b) => canAccessBranch(ctx, b.id));
-  const lockedBranch = (ctx.user && ctx.user.role === 'employee' && !ctx.user.all_branches)
+  const lockedBranch = (ctx.user && ctx.user.role === 'employee')
     ? ctx.user.branch_id : null;
   let branchFilter = lockedBranch != null ? lockedBranch
     : (query.branch ? Number(query.branch) : null);
@@ -3045,15 +3044,14 @@ function settingsPage(ctx, query, error) {
 
 // ---------- employees (admin) ----------
 async function branchSelectOptions(lang, selected) {
-  // selected: 'all' or branch id
+  // selected: branch id. Employees are always assigned to exactly one
+  // branch; there is no "all branches" employee anymore.
   const branches = await getBranches();
-  return `<option value="all"${selected === 'all' ? ' selected' : ''}>${esc(t(lang, 'all_branches'))}</option>` +
-    branches.map((b) =>
+  return branches.map((b) =>
       `<option value="${b.id}"${String(selected) === String(b.id) ? ' selected' : ''}>${esc(localName(b, lang))}</option>`
     ).join('');
 }
 async function employeeBranchLabel(lang, emp) {
-  if (emp.all_branches) return t(lang, 'all_branches');
   if (emp.branch_id == null) return '—';
   const b = await getBranch(emp.branch_id);
   return b ? localName(b, lang) : '—';
@@ -3102,7 +3100,7 @@ ${employees.length
     <div><label>${esc(t(lang, 'initial_password'))}</label>
     <input type="password" name="password" autocomplete="new-password" required></div>
     <div><label>${esc(t(lang, 'assigned_branch'))}</label>
-    <select name="branch">${await branchSelectOptions(lang, branches[0] ? branches[0].id : 'all')}</select></div>
+    <select name="branch">${await branchSelectOptions(lang, branches[0] ? branches[0].id : null)}</select></div>
   </div>
   <button class="btn" type="submit">${esc(t(lang, 'add'))}</button>
 </form>
@@ -3111,7 +3109,7 @@ ${employees.length
 }
 async function employeeEditPage(ctx, emp, query, error) {
   const { lang } = ctx;
-  const selected = emp.all_branches ? 'all' : emp.branch_id;
+  const selected = emp.branch_id;
   const body = `${flashFromQuery(lang, query)}${alertHtml('error', error)}
 <div class="card">
 <h3 style="margin-top:0">${esc(t(lang, 'edit_employee'))}: ${esc(emp.name)}
@@ -3148,31 +3146,12 @@ async function employeeEditPage(ctx, emp, query, error) {
   return adminLayout(lang, t(lang, 'edit_employee'), 'employees', body, ctx);
 }
 async function parseBranchChoice(value) {
-  if (value === 'all') return { branch_id: null, all_branches: 1 };
   const branch = await getBranch(Number(value));
   if (!branch) return null;
   return { branch_id: branch.id, all_branches: 0 };
 }
 
 // ---------- staff pages ----------
-function staffPasswordPage(ctx, query, error) {
-  const { lang } = ctx;
-  const body = `${flashFromQuery(lang, query)}${alertHtml('error', error)}
-<div class="card">
-<h3 style="margin-top:0">${esc(t(lang, 'change_my_password'))}</h3>
-<form method="post" action="/staff/password">
-  ${csrfField(ctx)}
-  <label>${esc(t(lang, 'current_password'))}</label>
-  <input type="password" name="current_password" autocomplete="current-password" required>
-  <label>${esc(t(lang, 'new_password'))}</label>
-  <input type="password" name="new_password" autocomplete="new-password" required>
-  <label>${esc(t(lang, 'password_confirm'))}</label>
-  <input type="password" name="new_password2" autocomplete="new-password" required>
-  <button class="btn" type="submit">${esc(t(lang, 'save'))}</button>
-</form>
-</div>`;
-  return staffLayout(lang, t(lang, 'change_my_password'), 'change_my_password', body, ctx);
-}
 function staffNoBranchPage(ctx) {
   const { lang } = ctx;
   const body = `<div class="card" style="text-align:center">
@@ -3281,7 +3260,7 @@ route('GET', '/api/display/:id', async (req, res, p, q, b, ctx) => {
   const svcOf = (tk) => ctx.lang === 'en'
     ? (tk.service_name_en || tk.service_name_ar) : tk.service_name_ar;
   const employees = await dbAll(
-    'SELECT * FROM employees WHERE active = 1 AND (all_branches = 1 OR branch_id = ?) ORDER BY name, id',
+    'SELECT * FROM employees WHERE active = 1 AND branch_id = ? ORDER BY name, id',
     branch.id);
   const counters = [];
   for (const emp of employees) {
@@ -3360,7 +3339,7 @@ route('GET', '/admin/login', async (req, res, p, q, b, ctx) => {
 route('POST', '/admin/login', loginHandler);
 route('POST', '/admin/logout', async (req, res, p, q, b, ctx) => {
   if (ctx.user && !guardCsrf(req, res, ctx, b)) return;
-  return redirect(res, '/', [cookieHeader('session', '', { maxAge: 0, secure: isHttps(req) })]);
+  return redirect(res, '/admin/login', [cookieHeader('session', '', { maxAge: 0, secure: isHttps(req) })]);
 });
 
 // admin pages + actions
@@ -3720,53 +3699,23 @@ for (const mode of ['admin', 'staff']) {
   route('POST', `/${mode}/ticket/:id/done`, ticketAction(mode, 'done'));
   route('POST', `/${mode}/ticket/:id/noshow`, ticketAction(mode, 'noshow'));
   route('POST', `/${mode}/ticket/:id/cancel`, ticketAction(mode, 'cancelled'));
-  route('GET', `/${mode}/appointments`, appointmentsPageHandler(mode));
-  route('POST', `/${mode}/appointment/:id/cancel`, appointmentCancelHandler(mode));
-  route('POST', `/${mode}/appointment/:id/pull`, appointmentPullHandler(mode));
+  // Advance appointments are admin-only: staff neither see nor act on them.
+  if (mode === 'admin') {
+    route('GET', `/${mode}/appointments`, appointmentsPageHandler(mode));
+    route('POST', `/${mode}/appointment/:id/cancel`, appointmentCancelHandler(mode));
+    route('POST', `/${mode}/appointment/:id/pull`, appointmentPullHandler(mode));
+  }
 }
 
-// staff landing + own password
+// staff landing (employees cannot change their own password; admin resets it)
 route('GET', '/staff', async (req, res, p, q, b, ctx) => {
   if (!await requireStaff(req, res, ctx)) return;
   const accessible = (await getBranches()).filter((br) => canAccessBranch(ctx, br.id));
   if (!accessible.length) return sendHtml(res, 200, staffNoBranchPage(ctx));
-  const target = (ctx.employee && !ctx.employee.all_branches && ctx.employee.branch_id != null)
+  const target = (ctx.employee && ctx.employee.branch_id != null)
     ? ctx.employee.branch_id : accessible[0].id;
   return redirect(res, `/staff/queue/${target}`);
 });
-route('GET', '/staff/password', async (req, res, p, q, b, ctx) => {
-  if (!await requireStaff(req, res, ctx)) return;
-  return sendHtml(res, 200, staffPasswordPage(ctx, q));
-});
-route('POST', '/staff/password', async (req, res, p, q, b, ctx) => {
-  if (!await requireStaff(req, res, ctx) || !guardCsrf(req, res, ctx, b)) return;
-  const { lang } = ctx;
-  const table = ctx.user.role === 'admin' ? 'admins' : 'employees';
-  const row = await dbGet(`SELECT * FROM ${table} WHERE id = ?`, ctx.user.id);
-  const current = String(b.current_password || '');
-  const next = String(b.new_password || '');
-  const next2 = String(b.new_password2 || '');
-  if (!row || !verifyPassword(current, row.salt, row.password_hash)) {
-    return sendHtml(res, 400, staffPasswordPage(ctx, {}, t(lang, 'err_current_password')));
-  }
-  if (next.length < 8) {
-    return sendHtml(res, 400, staffPasswordPage(ctx, {}, t(lang, 'err_password_short')));
-  }
-  if (next !== next2) {
-    return sendHtml(res, 400, staffPasswordPage(ctx, {}, t(lang, 'err_password_mismatch')));
-  }
-  const { salt, hash } = hashPassword(next);
-  if (ctx.user.role === 'employee') {
-    // bump session_version to invalidate other sessions, re-issue own cookie
-    await dbRun('UPDATE employees SET password_hash = ?, salt = ?, session_version = session_version + 1 WHERE id = ?', hash, salt, row.id);
-    const emp = await dbGet('SELECT session_version FROM employees WHERE id = ?', row.id);
-    const principal = { role: 'employee', id: row.id, session_version: emp.session_version };
-    return redirect(res, '/staff/password?ok=saved', [setSessionCookie(req, principal)]);
-  }
-  await dbRun('UPDATE admins SET password_hash = ?, salt = ? WHERE id = ?', hash, salt, row.id);
-  return redirect(res, '/staff/password?ok=saved');
-});
-
 // employees management (admin only)
 route('GET', '/admin/employees', async (req, res, p, q, b, ctx) => {
   if (!await requireAdmin(req, res, ctx)) return;
@@ -3778,7 +3727,7 @@ route('POST', '/admin/employees', async (req, res, p, q, b, ctx) => {
   const name = String(b.name || '').trim();
   const username = String(b.username || '').trim();
   const password = String(b.password || '');
-  const choice = await parseBranchChoice(String(b.branch || 'all'));
+  const choice = await parseBranchChoice(String(b.branch || ''));
   const fail = async (err) => sendHtml(res, 400, await employeesAdminPage(ctx, {}, err));
   if (!name) return fail(t(lang, 'err_name_required'));
   if (username.length < 3) return fail(t(lang, 'err_username_short'));
@@ -3802,7 +3751,7 @@ route('POST', '/admin/employees/:id', async (req, res, p, q, b, ctx) => {
   const emp = await dbGet('SELECT * FROM employees WHERE id = ?', Number(p.id));
   if (!emp) return redirect(res, '/admin/employees');
   const name = String(b.name || '').trim();
-  const choice = await parseBranchChoice(String(b.branch || 'all'));
+  const choice = await parseBranchChoice(String(b.branch || ''));
   const active = b.active ? 1 : 0;
   if (!name) return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_name_required')));
   if (!choice) return sendHtml(res, 400, await employeeEditPage(ctx, emp, {}, t(lang, 'err_not_found')));
